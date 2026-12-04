@@ -47,17 +47,22 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets, replication targets (remote clusters) |
 | resource | `cohesity_remote_cluster` | Register / edit / unregister a remote Cohesity cluster (e.g. a replication target) |
 | data source | `cohesity_remote_cluster` | Look up an already-registered remote cluster by name |
+| data source | `cohesity_source_object` | Find a node (resource group, virtual network, subnet, VPC, region, ...) in a registered Azure/AWS source's tree by name |
+| **action** | `cohesity_recover_azure_vms` | One-shot recovery of Azure VMs from a snapshot (newest, or as of a time) to a new or the original location; waits and fails if the recovery fails |
+| **action** | `cohesity_recover_aws_vms` | The same for EC2 instances (new region / VPC, or original location) |
 | resource | `cohesity_external_target` | Archival or tiering target on AWS S3, Azure blob, Google Cloud Storage (GCS), S3-compatible object stores or Oracle object storage |
 
 ```
 main.go
 internal/client/      HTTP client: auth, v1/v2 URL rules, error types (unit-tested)
 internal/provider/    provider, resources, data sources
-examples/             protect-azure-vm/  protect-aws-ec2/  policies/  sources/  external-targets/  remote-clusters/
+examples/             protect-azure-vm/  protect-aws-ec2/  policies/  sources/  external-targets/  remote-clusters/  recovery/
 ```
 
 The `policies/`, `sources/`, `external-targets/` and `remote-clusters/` examples each have their own README walking through
-create -> edit -> delete, and say which edits happen in place and which replace the object.
+create -> edit -> delete, and say which edits happen in place and which replace the object. `recovery/` shows the recovery
+**actions**, which are run on demand (`terraform apply -invoke=action.<type>.<name>`) and need **Terraform 1.14 or later**;
+everything else works on older Terraform versions.
 
 ## Try it locally
 
@@ -105,6 +110,12 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   remote cluster, out-of-band deletes recreated on the next plan, plan-time validation errors, and destroy ordering.
   External targets were exercised for AWS, Azure, Google (GCS), S3-compatible and Oracle, archival and tiering. The
   request bodies were checked against the sources below.
+- **Recovery actions (mock API only):** `terraform apply -invoke=...` for both actions: snapshot selection (newest, as of a
+  time, limited to a protection group, a VM with no snapshot rejected before anything is submitted), recover to a new
+  location and to the original location, rename, the status polling (`Running` -> `Succeeded`, `SucceededWithWarning` with
+  warnings shown, `Failed` failing the run with the cluster's messages), `wait = false`, plan-time validation (exactly one of
+  new/original location, bad time, empty list), the same action triggered by a resource's `action_trigger`, and a re-apply
+  not running it again. The mock checks the request body for the required fields of the published schema.
 - **Where the new request bodies come from** (none were run against a real cluster):
 
   | Resource | Source | Confidence |
@@ -113,6 +124,8 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
   | `cohesity_remote_cluster` register / edit / unregister | published v2 reference for `/remote-clusters` | medium -- spec only |
   | `cohesity_policy` `replication_targets` | community `policyTool.ps1` (`addreplica`), field for field; the remote cluster's name is looked up for you | high for the policy body; the cluster ID/name come from the spec above |
+  | `cohesity_recover_azure_vms` / `cohesity_recover_aws_vms` | published v2 reference for `POST /data-protect/recoveries`, `GET /data-protect/recoveries/{id}` and `GET /data-protect/objects/{id}/snapshots` (schema read directly from the spec) | medium -- spec only |
+  | `cohesity_source_object` | `GET v1 protectionSources` tree, as the AWS tag lookup | medium-low -- node `type` names are examples and the tree contents are assumed |
   | `cohesity_aws_source` register | published v2 reference for `POST /data-protect/sources/registrations` | medium -- spec only |
   | source credential edit (AWS) | `PUT /backupsources/{id}` flow from the community `updateAWSCredentials.py` | medium-high |
   | source credential edit (Azure) | the same flow with the Azure credentials path | **low -- extrapolated** |
@@ -139,6 +152,12 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
     address), that `GET` omits the password and encryption key (the provider keeps them from state either way), that a `PUT`
     of the fetched object with the new values merged in is accepted, and whether the cluster validates the remote
     credentials/connectivity at register time
+  - recovery: that the registered source's ID is what the recovery's `source` identifier wants; that the node IDs under the
+    source tree (resource groups, virtual networks, subnets, VPCs, regions, security groups, ...) are the ones `networkConfig`
+    expects, and what `type` strings those nodes have (the data source's `type` examples are guesses until seen on a
+    cluster -- its not-found error lists the real ones); that a snapshot's `id` is accepted as `objects[].snapshotId`; that
+    recovering to the original location needs no `originalSourceConfig` (it is omitted); and the exact behaviour of
+    "recover to original" over a VM that still exists
   - whether a cluster will refuse to delete a target/source/remote cluster that is still in use (the mock does for targets and
     remote clusters). A cluster does deny deleting a policy that is in use; the provider surfaces the cluster's error
 
@@ -161,6 +180,8 @@ Please try the resources against a throwaway group/source first.
 - Remote clusters: all attributes edit in place; the remote user's password and the replication key are kept (sensitive) in
   state. A policy's `replication_targets` (like `archival_targets`) is authoritative. Remove a policy's replica before
   removing the registration it points at, in two applies -- a cluster won't unregister a cluster in use.
+- Recovery is an **action**, not a resource: it runs only when invoked, never from a plain `plan`/`apply`, and keeps nothing in
+  state. Recovering "to the original location" and powering VMs on are real operations -- try them on a throwaway VM first.
 - `data_lock_*` on a policy is a Compliance (WORM) lock that nobody can shorten or remove until it expires.
 - There is no Key Vault integration; export `COHESITY_API_KEY` yourself (e.g. from `az keyvault secret show`).
 
@@ -168,7 +189,7 @@ Please try the resources against a throwaway group/source first.
 
 - Should this extend/contribute to the existing `cohesity/cohesity` provider on the Registry rather than live
   separately? How much of this does that provider already cover?
-- Recovery as a Terraform **action** (a one-shot rather than a stateful resource)
+- More actions: run a protection group now, recover files/folders and databases, cancel a recovery
 - Additive VM-membership resource vs. authoritative group
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases

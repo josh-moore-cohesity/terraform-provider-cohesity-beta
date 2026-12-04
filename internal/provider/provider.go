@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 
+	"github.com/hashicorp/terraform-plugin-framework/action"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -136,6 +137,15 @@ func (p *CohesityProvider) Configure(ctx context.Context, req provider.Configure
 	}
 	resp.ResourceData = c
 	resp.DataSourceData = c
+	resp.ActionData = c
+}
+
+// Actions are one-shot operations (Terraform 1.14+): they run, report progress and leave nothing in state.
+func (p *CohesityProvider) Actions(_ context.Context) []func() action.Action {
+	return []func() action.Action{
+		NewRecoverAzureVMsAction,
+		NewRecoverAWSVMsAction,
+	}
 }
 
 func (p *CohesityProvider) Resources(_ context.Context) []func() resource.Resource {
@@ -157,6 +167,6 @@ func (p *CohesityProvider) DataSources(_ context.Context) []func() datasource.Da
 		NewAWSSourceDataSource,
 		NewAWSVMDataSource,
 		NewAWSTagDataSource,
-		NewExternalTargetDataSource, NewRemoteClusterDataSource,
+		NewExternalTargetDataSource, NewRemoteClusterDataSource, NewSourceObjectDataSource,
 	}
 }
