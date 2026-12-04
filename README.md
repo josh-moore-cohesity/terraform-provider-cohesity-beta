@@ -1,4 +1,6 @@
-# terraform-provider-cohesity (proof of concept)
+> **Warning:** this code is provided on a best effort basis and is not in any way officially supported or sanctioned by Cohesity. The code is intentionally kept simple to retain value as example code. The code in this repository is provided as-is and the author accepts no liability for damages resulting from its use.
+
+# terraform-provider-cohesity-beta (proof of concept)
 
 > **Status: experimental. Not tested against a live Cohesity cluster.** This is a starting point for discussion,
 > not a supported product. See [Verification status](#verification-status).
