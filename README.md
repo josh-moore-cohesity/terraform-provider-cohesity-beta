@@ -119,7 +119,7 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
 
   | Resource | Source | Confidence |
   |---|---|---|
-  | `cohesity_protection_group`: the four calls | the [create](https://developers.cohesity.com/v1-cluster-7.5/reference/createprotectiongroup), [get](https://developers.cohesity.com/v1-cluster-7.5/reference/getprotectiongroupbyid), [update](https://developers.cohesity.com/v1-cluster-7.5/reference/updateprotectiongroup) and [delete](https://developers.cohesity.com/v1-cluster-7.5/reference/deleteprotectiongroup) reference pages: `POST /data-protect/protection-groups`, `GET`/`PUT`/`DELETE /data-protect/protection-groups/{id}`, `deleteSnapshots` is a documented delete query parameter | high for the endpoints; the per-environment body fields come from the community scripts and the original HCL modules |
+  | `cohesity_protection_group`: the four calls | the [create](https://developers.cohesity.com/v1-cluster-7.5/reference/createprotectiongroup), [get](https://developers.cohesity.com/v1-cluster-7.5/reference/getprotectiongroupbyid), [update](https://developers.cohesity.com/v1-cluster-7.5/reference/updateprotectiongroup) and [delete](https://developers.cohesity.com/v1-cluster-7.5/reference/deleteprotectiongroup) reference pages: `POST /data-protect/protection-groups`, `GET`/`PUT`/`DELETE /data-protect/protection-groups/{id}`, `deleteSnapshots` is a documented delete query parameter | high for the endpoints and field names: the request schema on the create page (`CreateOrUpdateProtectionGroupRequest`, `AzureNativeProtectionGroupParams`, `AwsNativeProtectionGroupParams`, the agent and snapshot-manager variants) was diffed field by field against what the resource sends, see [Protection group fields against the 7.5 reference](#protection-group-fields-against-the-75-reference). Defaults (indexing exclusion list, schedule, SLAs) come from the community scripts and the original HCL modules |
   | `cohesity_policy` create / edit / delete, extended retention, archive targets | community [`policyTool.ps1`](https://github.com/bseltz-cohesity/scripts/tree/master/powershell/policyTool), field for field | high -- the script is widely used |
   | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
   | `cohesity_remote_cluster` register / edit / unregister | published v2 reference for `/remote-clusters` | medium -- spec only |
@@ -162,13 +162,58 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
 
 Please try the resources against a throwaway group/source first.
 
+## Protection group fields against the 7.5 reference
+
+The request body of `cohesity_protection_group` was compared with the schemas on the
+[createprotectiongroup](https://developers.cohesity.com/v1-cluster-7.5/reference/createprotectiongroup) page.
+
+| API field (`CreateOrUpdateProtectionGroupRequest`) | Terraform |
+|---|---|
+| `name`, `policyId`, `environment` (the only required fields) | `name`, `policy_id`, `environment` |
+| `description`, `isPaused`, `priority` (`kLow`/`kMedium`/`kHigh`), `qosPolicy` (`kBackupHDD`/`kBackupSSD`/`kTestAndDevHigh`/`kBackupAll`), `storageDomainId` | same names in snake case; enums are checked at plan time |
+| `startTime` (`hour` 0-23, `minute` 0-59, `timeZone`), `sla` (`kFull`/`kIncremental`, minutes >= 1) | `start_hour`, `start_minute`, `time_zone`, `sla_full_minutes`, `sla_incremental_minutes`; ranges checked at plan time |
+| `abortInBlackouts`, `pauseInBlackouts`, `advancedConfigs`, `alertPolicy`, `endTimeUsecs`, `pausedNote` | not modeled; kept as the cluster has them on update (`abortInBlackouts` and `alertPolicy` get a default on create) |
+| `isActive`, `permissions`, `missingEntities` | **not sent**. They are not part of the 7.5 request schema; the community scripts send them, earlier revisions of this provider copied that |
+
+`azureParams` (protection type `kNative`, `AzureNativeProtectionGroupParams`):
+
+| API field | Terraform |
+|---|---|
+| `objects[].id` | `azure_params.vm_object_ids` |
+| `excludeObjectIds` | `azure_params.exclude_object_ids` |
+| `indexingPolicy.enableIndexing` | `enable_indexing` |
+| `sourceId`, `sourceName` | not sent for Azure (optional in the schema; the cluster derives them) |
+| `vmTagIds`, `excludeVmTagIds`, `diskExclusionParams`, `cloudMigration`, `dataTransferInfo`, `cloudPrePostScript`, per-object `diskExclusionParams` | not modeled |
+| the other Azure protection types (SQL, blob, Cosmos, ...) | not modeled |
+
+`awsParams`: which fields each protection type accepts, and what the resource does about it:
+
+| API field | `kNative` | `kAgent` | `kSnapshotManager` |
+|---|---|---|---|
+| `objects[].id` | `vm_object_ids` | `vm_object_ids` (**required** by the API) | `vm_object_ids` |
+| `sourceId` / `sourceName` | `source_id` / looked up | same | same |
+| `excludeObjectIds` | `exclude_object_ids` | `exclude_object_ids` | `exclude_object_ids` |
+| `vmTagIds`, `excludeVmTagIds` | `include_tag_ids`, `exclude_tag_ids` | **not in the schema**; setting tags is a plan-time error | `include_tag_ids`, `exclude_tag_ids` |
+| `indexingPolicy` | `enable_indexing` | `enable_indexing` | **not in the schema**; not sent, `enable_indexing` has no effect |
+| `retentionPolicy` | `retention_policy` | n/a | n/a |
+| `appConsistentSnapshot` | n/a | `app_consistent_snapshot` | n/a |
+| `createAmi`, `amiCreationFrequency` | n/a | n/a | `create_ami`, `ami_creation_frequency` |
+| `volumeExclusionParams`, per-object `volumeExclusionParams` | not modeled | n/a | not modeled |
+
+The API lists many more AWS protection types (RDS, Aurora, S3, DynamoDB, EBS volumes, ...); none are modeled. The default
+file-indexing exclusion list sent for new `kNative`/`kAgent` groups is the community script's, not an API default.
+
 ## Behavior to be aware of
 
 - **The VM list is authoritative.** `cohesity_protection_group` owns the whole `azure_params.vm_object_ids` set; VMs
   added to the group elsewhere are removed on the next apply. (The earlier module-based approach only *added* a
   VM to an existing group.) An additive membership resource is a natural follow-up.
-- Azure groups model `kNative` only; AWS groups support all three protection types. Fields Terraform doesn't
-  manage (advanced configs, per-object settings) are preserved on update. For AWS, the tag lists are authoritative
+- Azure groups model `kNative` only; AWS groups support `kNative`, `kAgent` and `kSnapshotManager`, and each accepts only the
+  fields the API defines for it (see the table below). Fields Terraform doesn't manage (advanced configs, per-object and
+  per-volume/disk exclusions) are preserved on update.
+- The optional extras (`exclude_object_ids`, `retention_policy`, `create_ami`, `ami_creation_frequency`,
+  `app_consistent_snapshot`) are *not managed* while omitted. Once set, drift is detected; removing one from the
+  configuration stops managing it but does not reset the value on the cluster. For AWS, the tag lists are authoritative
   too (the HCL module only ever appended tag groups), and VM names/tags are resolved with data sources rather than
   inside the resource. New AWS groups get the script's standard file-indexing exclusion list.
 - Sources: credentials (AWS access/secret key; Azure application ID, tenant ID and secret) edit **in place**.

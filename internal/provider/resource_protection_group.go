@@ -57,7 +57,8 @@ type pgModel struct {
 }
 
 type azureParamsModel struct {
-	VMObjectIDs types.Set `tfsdk:"vm_object_ids"`
+	VMObjectIDs      types.Set `tfsdk:"vm_object_ids"`
+	ExcludeObjectIDs types.Set `tfsdk:"exclude_object_ids"`
 }
 
 type awsParamsModel struct {
@@ -66,9 +67,18 @@ type awsParamsModel struct {
 	VMObjectIDs    types.Set    `tfsdk:"vm_object_ids"`
 	IncludeTagIDs  types.List   `tfsdk:"include_tag_ids"`
 	ExcludeTagIDs  types.List   `tfsdk:"exclude_tag_ids"`
+
+	ExcludeObjectIDs     types.Set    `tfsdk:"exclude_object_ids"`
+	RetentionPolicy      types.String `tfsdk:"retention_policy"`
+	CreateAMI            types.Bool   `tfsdk:"create_ami"`
+	AMICreationFrequency types.Int64  `tfsdk:"ami_creation_frequency"`
+	AppConsistent        types.Bool   `tfsdk:"app_consistent_snapshot"`
 }
 
-var azureParamsAttrTypes = map[string]attr.Type{"vm_object_ids": types.SetType{ElemType: types.Int64Type}}
+var azureParamsAttrTypes = map[string]attr.Type{
+	"vm_object_ids":      types.SetType{ElemType: types.Int64Type},
+	"exclude_object_ids": types.SetType{ElemType: types.Int64Type},
+}
 
 var awsParamsAttrTypes = map[string]attr.Type{
 	"source_id":       types.Int64Type,
@@ -76,6 +86,12 @@ var awsParamsAttrTypes = map[string]attr.Type{
 	"vm_object_ids":   types.SetType{ElemType: types.Int64Type},
 	"include_tag_ids": types.ListType{ElemType: tagGroupsType}, // a list of groups, each a list of tag IDs
 	"exclude_tag_ids": types.ListType{ElemType: tagGroupsType},
+
+	"exclude_object_ids":      types.SetType{ElemType: types.Int64Type},
+	"retention_policy":        types.StringType,
+	"create_ami":              types.BoolType,
+	"ami_creation_frequency":  types.Int64Type,
+	"app_consistent_snapshot": types.BoolType,
 }
 
 func (m pgModel) common() pgCommon {
@@ -111,6 +127,10 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Required: true, ElementType: types.Int64Type,
 				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative: VMs added to the group outside Terraform are removed on the next apply.",
 			},
+			"exclude_object_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: "Object IDs of VMs to exclude from the group (`excludeObjectIds`). Not managed when omitted.",
+			},
 		},
 	}
 	attrs["aws_params"] = schema.SingleNestedAttribute{
@@ -125,7 +145,7 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"protection_type": schema.StringAttribute{
 				Optional: true, Computed: true, Default: stringdefault.StaticString("kNative"),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Description:   "`kNative`, `kAgent` or `kSnapshotManager`. Cannot be changed.",
+				Description:   "`kNative` (default), `kAgent` or `kSnapshotManager`. The API defines many more protection types (RDS, S3, DynamoDB, ...); only these three are modeled. `kAgent` takes only `vm_object_ids` (no tags); `kSnapshotManager` has no file indexing, so `enable_indexing` has no effect on it. Cannot be changed.",
 			},
 			"vm_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
@@ -137,7 +157,27 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"exclude_tag_ids": schema.ListAttribute{
 				Optional: true, ElementType: tagGroupsType,
-				Description: "Same shape as `include_tag_ids`; instances matching any group are excluded.",
+				Description: "Same shape as `include_tag_ids`; instances matching any group are excluded. Not available for `kAgent`.",
+			},
+			"exclude_object_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: "Object IDs of instances to exclude from the group (`excludeObjectIds`). Not managed when omitted.",
+			},
+			"retention_policy": schema.StringAttribute{
+				Optional:    true,
+				Description: "`kNative` only: `kRetainLastSnapshot` or `kDeleteSnapshotAfterBackup` -- whether to delete the cloud snapshot after the backup completes or keep it until the next run. Not managed when omitted.",
+			},
+			"create_ami": schema.BoolAttribute{
+				Optional:    true,
+				Description: "`kSnapshotManager` only: create an AMI after taking the snapshots. Not managed when omitted.",
+			},
+			"ami_creation_frequency": schema.Int64Attribute{
+				Optional:    true,
+				Description: "`kSnapshotManager` only, with `create_ami`: create an AMI after every n runs (2 = every other run, starting with the first).",
+			},
+			"app_consistent_snapshot": schema.BoolAttribute{
+				Optional:    true,
+				Description: "`kAgent` only: quiesce apps and the file system to take app-consistent snapshots. Not managed when omitted.",
 			},
 		},
 	}
@@ -165,6 +205,7 @@ func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.Valid
 	if resp.Diagnostics.HasError() || m.Environment.IsUnknown() {
 		return
 	}
+	pgValidateCommon(m, resp)
 	env := m.Environment.ValueString()
 	if !inList(env, pgEnvironments...) {
 		resp.Diagnostics.AddAttributeError(path.Root("environment"), "Invalid value",
@@ -188,18 +229,17 @@ func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.Valid
 		if m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}).HasError() {
 			return
 		}
-		if a.VMObjectIDs.IsUnknown() || a.IncludeTagIDs.IsUnknown() {
+		if a.ProtectionType.IsUnknown() || a.SourceID.IsUnknown() || a.VMObjectIDs.IsUnknown() || a.IncludeTagIDs.IsUnknown() ||
+			a.ExcludeTagIDs.IsUnknown() || a.ExcludeObjectIDs.IsUnknown() || a.RetentionPolicy.IsUnknown() ||
+			a.CreateAMI.IsUnknown() || a.AMICreationFrequency.IsUnknown() || a.AppConsistent.IsUnknown() {
 			return
 		}
-		if (a.VMObjectIDs.IsNull() || len(a.VMObjectIDs.Elements()) == 0) && (a.IncludeTagIDs.IsNull() || len(a.IncludeTagIDs.Elements()) == 0) {
-			resp.Diagnostics.AddAttributeError(path.Root("aws_params").AtName("vm_object_ids"), "Nothing to protect",
-				"Set vm_object_ids and/or include_tag_ids.")
+		in, err := awsInputsFromModel(ctx, a)
+		if err != nil {
+			return // elements still unknown; checked again at apply time
 		}
-		if known(a.ProtectionType) {
-			if _, ok := awsParamKeys[a.ProtectionType.ValueString()]; !ok {
-				resp.Diagnostics.AddAttributeError(path.Root("aws_params").AtName("protection_type"), "Invalid value",
-					"must be kNative, kAgent or kSnapshotManager")
-			}
+		if err := validateAWSInputs(in); err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("aws_params"), "Invalid aws_params", err.Error())
 		}
 	}
 }
@@ -219,30 +259,29 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 		if d := az.VMObjectIDs.ElementsAs(ctx, &ids, false); d.HasError() {
 			return fmt.Errorf("reading azure_params.vm_object_ids: %v", d)
 		}
-		applyAzureParams(body, m.EnableIndexing.ValueBool(), ids)
+		var excl *[]int64
+		if !az.ExcludeObjectIDs.IsNull() {
+			x := []int64{}
+			if d := az.ExcludeObjectIDs.ElementsAs(ctx, &x, false); d.HasError() {
+				return fmt.Errorf("reading azure_params.exclude_object_ids: %v", d)
+			}
+			excl = &x
+		}
+		applyAzureParams(body, m.EnableIndexing.ValueBool(), ids, excl)
 	case "kAWS":
 		var a awsParamsModel
 		if d := m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}); d.HasError() {
 			return fmt.Errorf("reading aws_params: %v", d)
 		}
-		in := awsInputs{SourceID: a.SourceID.ValueInt64(), ProtectionType: a.ProtectionType.ValueString()}
-		if !a.VMObjectIDs.IsNull() {
-			if d := a.VMObjectIDs.ElementsAs(ctx, &in.VMIDs, false); d.HasError() {
-				return fmt.Errorf("reading aws_params.vm_object_ids: %v", d)
-			}
-		}
-		var err error
-		if in.Include, err = tagGroupsFrom(ctx, a.IncludeTagIDs); err != nil {
-			return fmt.Errorf("reading include_tag_ids: %w", err)
-		}
-		if in.Exclude, err = tagGroupsFrom(ctx, a.ExcludeTagIDs); err != nil {
-			return fmt.Errorf("reading exclude_tag_ids: %w", err)
+		in, err := awsInputsFromModel(ctx, a)
+		if err != nil {
+			return err
 		}
 		name := ""
 		if isNew {
 			name = sourceNameByID(ctx, r.c, "kAWS", in.SourceID)
 		}
-		return applyAWSParams(body, m.EnableIndexing.ValueBool(), in, name, isNew)
+		return applyAWSParams(body, m.EnableIndexing.ValueBool(), in, name)
 	default:
 		return fmt.Errorf("environment must be one of %s, got %q", strings.Join(pgEnvironments, ", "), env)
 	}
@@ -331,7 +370,15 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		}
 		set, d := types.SetValueFrom(ctx, types.Int64Type, idsOf(asSlice(dig(native, "objects"))))
 		resp.Diagnostics.Append(d...)
-		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set})
+		priorAz := azureParamsModel{ExcludeObjectIDs: types.SetNull(types.Int64Type)}
+		if !st.AzureParams.IsNull() {
+			resp.Diagnostics.Append(st.AzureParams.As(ctx, &priorAz, basetypes.ObjectAsOptions{})...)
+		}
+		excl, err := optIDs(ctx, priorAz.ExcludeObjectIDs, idsOfInts(asSlice(dig(native, "excludeObjectIds"))))
+		if err != nil {
+			resp.Diagnostics.AddError("Reading exclude_object_ids failed", err.Error())
+		}
+		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set, ExcludeObjectIDs: excl})
 		resp.Diagnostics.Append(d...)
 		st.AzureParams = obj
 		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)
@@ -342,6 +389,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		} else {
 			prior = awsParamsModel{
 				VMObjectIDs: types.SetNull(types.Int64Type), IncludeTagIDs: types.ListNull(tagGroupsType), ExcludeTagIDs: types.ListNull(tagGroupsType),
+				ExcludeObjectIDs: types.SetNull(types.Int64Type),
 			}
 		}
 		ptype := asString(dig(g, "awsParams", "protectionType"))
@@ -365,6 +413,13 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 			a.VMObjectIDs = set
 		}
 		var err error
+		if a.ExcludeObjectIDs, err = optIDs(ctx, prior.ExcludeObjectIDs, idsOfInts(asSlice(dig(p, "excludeObjectIds")))); err != nil {
+			resp.Diagnostics.AddError("Reading exclude_object_ids failed", err.Error())
+		}
+		a.RetentionPolicy = keepString(prior.RetentionPolicy, dig(p, "retentionPolicy"))
+		a.CreateAMI = keepBool(prior.CreateAMI, dig(p, "createAmi"))
+		a.AMICreationFrequency = keepInt(prior.AMICreationFrequency, dig(p, "amiCreationFrequency"))
+		a.AppConsistent = keepBool(prior.AppConsistent, dig(p, "appConsistentSnapshot"))
 		if a.IncludeTagIDs, err = tagGroupsToList(ctx, parseTagGroups(dig(p, "vmTagIds")), prior.IncludeTagIDs); err != nil {
 			resp.Diagnostics.AddError("Reading include tags failed", err.Error())
 		}
@@ -420,4 +475,38 @@ func (r *protectionGroup) Delete(ctx context.Context, req resource.DeleteRequest
 	if err := r.c.Do(ctx, "DELETE", "v2", ep, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Deleting protection group failed", err.Error())
 	}
+}
+
+// idsOfInts: a JSON array of numbers -> []int64 (not objects: see idsOf).
+func idsOfInts(v []any) []int64 {
+	out := []int64{}
+	for _, x := range v {
+		if n, ok := asInt64(x); ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// pgValidateCommon checks the shared attributes against the ranges and enums on the 7.5 createprotectiongroup page
+// (priority, qosPolicy, startTime hour 0-23 / minute 0-59, SLA minutes >= 1).
+func pgValidateCommon(m pgModel, resp *resource.ValidateConfigResponse) {
+	str := func(name string, v types.String, allowed ...string) {
+		if known(v) && !inList(v.ValueString(), allowed...) {
+			resp.Diagnostics.AddAttributeError(path.Root(name), "Invalid value",
+				fmt.Sprintf("%q is not valid; use one of: %s", v.ValueString(), strings.Join(allowed, ", ")))
+		}
+	}
+	num := func(name string, v types.Int64, min, max int64) {
+		if !v.IsNull() && !v.IsUnknown() && (v.ValueInt64() < min || v.ValueInt64() > max) {
+			resp.Diagnostics.AddAttributeError(path.Root(name), "Out of range",
+				fmt.Sprintf("%s must be between %d and %d, got %d.", name, min, max, v.ValueInt64()))
+		}
+	}
+	str("priority", m.Priority, "kLow", "kMedium", "kHigh")
+	str("qos_policy", m.QosPolicy, "kBackupHDD", "kBackupSSD", "kTestAndDevHigh", "kBackupAll")
+	num("start_hour", m.StartHour, 0, 23)
+	num("start_minute", m.StartMinute, 0, 59)
+	num("sla_full_minutes", m.SLAFullMinutes, 1, 1<<31)
+	num("sla_incremental_minutes", m.SLAIncrMinutes, 1, 1<<31)
 }
