@@ -33,6 +33,7 @@ var (
 	policyScheduleUnits  = []string{"Minutes", "Hours", "Days", "Weeks", "Months"}
 	policyRetentionUnits = []string{"Days", "Weeks", "Months", "Years"}
 	archiveScheduleUnits = []string{"Runs", "Days", "Weeks", "Months", "Years"}
+	replicaScheduleUnits = archiveScheduleUnits // replication, like archival, can't run every N minutes
 	weekdays             = []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
 	weeksOfMonth         = []string{"First", "Second", "Third", "Fourth", "Last"}
 )
@@ -57,7 +58,25 @@ type policyModel struct {
 	RetryIntervalMinutes types.Int64  `tfsdk:"retry_interval_minutes"`
 	ExtendedRetention    types.List   `tfsdk:"extended_retention"`
 	ArchivalTargets      types.List   `tfsdk:"archival_targets"`
+	ReplicationTargets   types.List   `tfsdk:"replication_targets"`
 }
+
+type replicaModel struct {
+	ClusterID         types.Int64  `tfsdk:"cluster_id"`
+	ScheduleUnit      types.String `tfsdk:"schedule_unit"`
+	ScheduleFrequency types.Int64  `tfsdk:"schedule_frequency"`
+	DayOfWeek         types.String `tfsdk:"day_of_week"`
+	WeekOfMonth       types.String `tfsdk:"week_of_month"`
+	RetentionUnit     types.String `tfsdk:"retention_unit"`
+	RetentionDuration types.Int64  `tfsdk:"retention_duration"`
+	CopyOnRunSuccess  types.Bool   `tfsdk:"copy_on_run_success"`
+}
+
+var replicaType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"cluster_id": types.Int64Type, "schedule_unit": types.StringType, "schedule_frequency": types.Int64Type,
+	"day_of_week": types.StringType, "week_of_month": types.StringType,
+	"retention_unit": types.StringType, "retention_duration": types.Int64Type, "copy_on_run_success": types.BoolType,
+}}
 
 type extRetModel struct {
 	ScheduleUnit      types.String `tfsdk:"schedule_unit"`
@@ -95,8 +114,9 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "A protection policy (v2 data-protect/policies): base schedule and retention, optional extended retention, " +
-			"and archival (cloud) targets. Edits are applied as GET + overlay + PUT, so policy settings this resource doesn't " +
-			"model (log backups, replication, blackout windows, ...) are left untouched.",
+			"archival (cloud) targets and replication (remote cluster) targets. Edits are applied as GET + overlay + PUT, so policy " +
+			"settings this resource doesn't model (log backups, blackout windows, ...) are left untouched. " +
+			"`archival_targets` and `replication_targets` are authoritative: ones added elsewhere are removed on the next apply.",
 		Attributes: map[string]schema.Attribute{
 			"id":          schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":        schema.StringAttribute{Required: true},
@@ -152,6 +172,22 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"retention_duration": schema.Int64Attribute{Required: true},
 					"copy_on_run_success": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
 						Description: "Archive only after the run succeeds."},
+				}},
+			},
+			"replication_targets": schema.ListNestedAttribute{
+				Optional: true,
+				Description: "Replicate backups to a remote cluster -- see `cohesity_remote_cluster`. The remote cluster must be " +
+					"registered with `purpose` including `Replication`.",
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"cluster_id":         schema.Int64Attribute{Required: true, Description: "Remote cluster ID (`cohesity_remote_cluster.x.id`)."},
+					"schedule_unit":      schema.StringAttribute{Required: true, Description: "Runs (every run), Days, Weeks, Months or Years."},
+					"schedule_frequency": schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(1), Description: "Ignored for Runs."},
+					"day_of_week":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("Sunday"), Description: "Used by Weeks and Months schedules."},
+					"week_of_month":      schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("First"), Description: "Used by Months schedules."},
+					"retention_unit":     schema.StringAttribute{Required: true, Description: "How long the replica is kept on the remote cluster: Days, Weeks, Months or Years."},
+					"retention_duration": schema.Int64Attribute{Required: true},
+					"copy_on_run_success": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
+						Description: "Replicate only after the run succeeds."},
 				}},
 			},
 		},
@@ -231,6 +267,19 @@ func (r *policyResource) ValidateConfig(ctx context.Context, req resource.Valida
 				}
 				if known(a.RetentionUnit) && !inList(a.RetentionUnit.ValueString(), policyRetentionUnits...) {
 					bad("archival_targets", a.RetentionUnit.ValueString(), policyRetentionUnits)
+				}
+			}
+		}
+	}
+	if !m.ReplicationTargets.IsUnknown() && !m.ReplicationTargets.IsNull() {
+		var reps []replicaModel
+		if !m.ReplicationTargets.ElementsAs(ctx, &reps, false).HasError() {
+			for _, a := range reps {
+				if known(a.ScheduleUnit) && !inList(a.ScheduleUnit.ValueString(), replicaScheduleUnits...) {
+					bad("replication_targets", a.ScheduleUnit.ValueString(), replicaScheduleUnits)
+				}
+				if known(a.RetentionUnit) && !inList(a.RetentionUnit.ValueString(), policyRetentionUnits...) {
+					bad("replication_targets", a.RetentionUnit.ValueString(), policyRetentionUnits)
 				}
 			}
 		}
@@ -350,19 +399,8 @@ func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m
 			if !ok {
 				return fmt.Errorf("external target %d not found", a.TargetID.ValueInt64())
 			}
-			sched := map[string]any{"unit": a.ScheduleUnit.ValueString()}
-			switch a.ScheduleUnit.ValueString() {
-			case "Days", "Years":
-				sched["frequency"] = a.ScheduleFrequency.ValueInt64()
-			case "Weeks":
-				sched["weekSchedule"] = map[string]any{"dayOfWeek": []string{a.DayOfWeek.ValueString()}}
-				sched["frequency"] = a.ScheduleFrequency.ValueInt64()
-			case "Months":
-				sched["monthSchedule"] = map[string]any{"dayOfWeek": []string{a.DayOfWeek.ValueString()}, "weekOfMonth": a.WeekOfMonth.ValueString()}
-				sched["frequency"] = a.ScheduleFrequency.ValueInt64()
-			}
 			list = append(list, map[string]any{
-				"schedule":         sched,
+				"schedule":         targetSchedule(a.ScheduleUnit.ValueString(), a.ScheduleFrequency.ValueInt64(), a.DayOfWeek.ValueString(), a.WeekOfMonth.ValueString()),
 				"retention":        retentionBody(a.RetentionUnit.ValueString(), a.RetentionDuration.ValueInt64(), nil, ""),
 				"copyOnRunSuccess": a.CopyOnRunSuccess.ValueBool(),
 				"targetId":         a.TargetID.ValueInt64(),
@@ -374,7 +412,79 @@ func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m
 	} else {
 		delete(rtp, "archivalTargets")
 	}
+
+	var reps []replicaModel
+	if !m.ReplicationTargets.IsNull() {
+		if d := m.ReplicationTargets.ElementsAs(ctx, &reps, false); d.HasError() {
+			return fmt.Errorf("reading replication_targets: %v", d)
+		}
+	}
+	// Replicas that aren't remote clusters (e.g. cloud replication) aren't modeled; keep them as they are.
+	list := []any{}
+	for _, e := range asSlice(rtp["replicationTargets"]) {
+		if asString(dig(e, "targetType")) != "RemoteCluster" {
+			list = append(list, e)
+		}
+	}
+	if len(reps) > 0 {
+		names, err := remoteClusterNames(ctx, r.c)
+		if err != nil {
+			return err
+		}
+		for _, a := range reps {
+			name, ok := names[a.ClusterID.ValueInt64()]
+			if !ok {
+				return fmt.Errorf("remote cluster %d not found (is it registered?)", a.ClusterID.ValueInt64())
+			}
+			list = append(list, map[string]any{
+				"schedule":         targetSchedule(a.ScheduleUnit.ValueString(), a.ScheduleFrequency.ValueInt64(), a.DayOfWeek.ValueString(), a.WeekOfMonth.ValueString()),
+				"retention":        retentionBody(a.RetentionUnit.ValueString(), a.RetentionDuration.ValueInt64(), nil, ""),
+				"copyOnRunSuccess": a.CopyOnRunSuccess.ValueBool(),
+				"targetType":       "RemoteCluster",
+				"remoteTargetConfig": map[string]any{
+					"clusterId":   a.ClusterID.ValueInt64(),
+					"clusterName": name,
+				},
+			})
+		}
+	}
+	if len(list) > 0 {
+		rtp["replicationTargets"] = list
+	} else {
+		delete(rtp, "replicationTargets")
+	}
 	return nil
+}
+
+// targetSchedule builds the schedule of an archival or replication target (as policyTool.ps1 does).
+func targetSchedule(unit string, freq int64, dow, wom string) map[string]any {
+	sched := map[string]any{"unit": unit}
+	switch unit {
+	case "Days", "Years":
+		sched["frequency"] = freq
+	case "Weeks":
+		sched["weekSchedule"] = map[string]any{"dayOfWeek": []string{dow}}
+		sched["frequency"] = freq
+	case "Months":
+		sched["monthSchedule"] = map[string]any{"dayOfWeek": []string{dow}, "weekOfMonth": wom}
+		sched["frequency"] = freq
+	}
+	return sched
+}
+
+// parseTargetSchedule is the inverse of targetSchedule: unit, frequency, day of week, week of month.
+func parseTargetSchedule(a any) (string, types.Int64, string, string) {
+	dow, wom := "Sunday", "First"
+	if sub := dig(a, "schedule", "weekSchedule"); sub != nil {
+		dow = firstStr(dig(sub, "dayOfWeek"), dow)
+	}
+	if sub := dig(a, "schedule", "monthSchedule"); sub != nil {
+		dow = firstStr(dig(sub, "dayOfWeek"), dow)
+		if w := asString(dig(sub, "weekOfMonth")); w != "" {
+			wom = w
+		}
+	}
+	return asString(dig(a, "schedule", "unit")), optInt(dig(a, "schedule", "frequency")), dow, wom
 }
 
 // ------------------------------------------------------------------ CRUD
@@ -532,21 +642,11 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	for _, a := range asSlice(dig(p, "remoteTargetPolicy", "archivalTargets")) {
 		tid, _ := asInt64(dig(a, "targetId"))
 		rd, _ := asInt64(dig(a, "retention", "duration"))
-		unit := asString(dig(a, "schedule", "unit"))
-		dow, wom := "Sunday", "First"
-		if sub := dig(a, "schedule", "weekSchedule"); sub != nil {
-			dow = firstStr(dig(sub, "dayOfWeek"), dow)
-		}
-		if sub := dig(a, "schedule", "monthSchedule"); sub != nil {
-			dow = firstStr(dig(sub, "dayOfWeek"), dow)
-			if w := asString(dig(sub, "weekOfMonth")); w != "" {
-				wom = w
-			}
-		}
+		unit, freq, dow, wom := parseTargetSchedule(a)
 		copyOK, _ := dig(a, "copyOnRunSuccess").(bool)
 		arch = append(arch, archiveModel{
 			TargetID: types.Int64Value(tid), ScheduleUnit: types.StringValue(unit),
-			ScheduleFrequency: optInt(dig(a, "schedule", "frequency")),
+			ScheduleFrequency: freq,
 			DayOfWeek:         types.StringValue(dow), WeekOfMonth: types.StringValue(wom),
 			RetentionUnit: types.StringValue(asString(dig(a, "retention", "unit"))), RetentionDuration: types.Int64Value(rd),
 			CopyOnRunSuccess: types.BoolValue(copyOK),
@@ -558,6 +658,31 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		l, d := types.ListValueFrom(ctx, archiveType, arch)
 		resp.Diagnostics.Append(d...)
 		st.ArchivalTargets = l
+	}
+
+	// replication targets (remote clusters only; other replica kinds are left alone on update)
+	var reps []replicaModel
+	for _, a := range asSlice(dig(p, "remoteTargetPolicy", "replicationTargets")) {
+		if asString(dig(a, "targetType")) != "RemoteCluster" {
+			continue
+		}
+		cid, _ := asInt64(dig(a, "remoteTargetConfig", "clusterId"))
+		rd, _ := asInt64(dig(a, "retention", "duration"))
+		unit, freq, dow, wom := parseTargetSchedule(a)
+		copyOK, _ := dig(a, "copyOnRunSuccess").(bool)
+		reps = append(reps, replicaModel{
+			ClusterID: types.Int64Value(cid), ScheduleUnit: types.StringValue(unit), ScheduleFrequency: freq,
+			DayOfWeek: types.StringValue(dow), WeekOfMonth: types.StringValue(wom),
+			RetentionUnit: types.StringValue(asString(dig(a, "retention", "unit"))), RetentionDuration: types.Int64Value(rd),
+			CopyOnRunSuccess: types.BoolValue(copyOK),
+		})
+	}
+	if len(reps) == 0 && st.ReplicationTargets.IsNull() {
+		st.ReplicationTargets = types.ListNull(replicaType)
+	} else {
+		l, d := types.ListValueFrom(ctx, replicaType, reps)
+		resp.Diagnostics.Append(d...)
+		st.ReplicationTargets = l
 	}
 	if resp.Diagnostics.HasError() {
 		return

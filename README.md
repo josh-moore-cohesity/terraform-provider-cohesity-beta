@@ -44,17 +44,19 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_external_target` | Look up an external target by name |
 | resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
 | resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
-| resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets |
+| resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets, replication targets (remote clusters) |
+| resource | `cohesity_remote_cluster` | Register / edit / unregister a remote Cohesity cluster (e.g. a replication target) |
+| data source | `cohesity_remote_cluster` | Look up an already-registered remote cluster by name |
 | resource | `cohesity_external_target` | Archival or tiering target on AWS S3, Azure blob, Google Cloud Storage (GCS), S3-compatible object stores or Oracle object storage |
 
 ```
 main.go
 internal/client/      HTTP client: auth, v1/v2 URL rules, error types (unit-tested)
 internal/provider/    provider, resources, data sources
-examples/             protect-azure-vm/  protect-aws-ec2/  policies/  sources/  external-targets/
+examples/             protect-azure-vm/  protect-aws-ec2/  policies/  sources/  external-targets/  remote-clusters/
 ```
 
-The `policies/`, `sources/` and `external-targets/` examples each have their own README walking through
+The `policies/`, `sources/`, `external-targets/` and `remote-clusters/` examples each have their own README walking through
 create -> edit -> delete, and say which edits happen in place and which replace the object.
 
 ## Try it locally
@@ -96,17 +98,21 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   and "nothing to protect" caught at plan time.
   **All of this was run against a mock API I wrote, not a real cluster.** A mock only proves the provider's own
   logic; it can't catch a wrong endpoint or field name.
-- **Also tested the same way (mock API only):** the `policies/`, `sources/` and `external-targets/` examples:
-  create, no-op re-plan, in-place edits (retention, extended retention, adding/removing an archive target,
-  credential rotation on sources and targets), forced replacement (rename, bucket change), a replace being
-  refused by the mock while a policy still uses the target, out-of-band deletes recreated on the next plan, and
-  destroy ordering. The request bodies were checked against the sources below.
+- **Also tested the same way (mock API only):** the `policies/`, `sources/`, `external-targets/` and
+  `remote-clusters/` examples: create, no-op re-plan, in-place edits (retention, extended retention, adding/removing
+  an archive or replication target, credential rotation on sources, targets and remote clusters), forced replacement
+  (rename, bucket change), a replace or unregister being refused by the mock while a policy still uses the target or
+  remote cluster, out-of-band deletes recreated on the next plan, plan-time validation errors, and destroy ordering.
+  External targets were exercised for AWS, Azure, Google (GCS), S3-compatible and Oracle, archival and tiering. The
+  request bodies were checked against the sources below.
 - **Where the new request bodies come from** (none were run against a real cluster):
 
   | Resource | Source | Confidence |
   |---|---|---|
   | `cohesity_policy` create / edit / delete, extended retention, archive targets | community [`policyTool.ps1`](https://github.com/bseltz-cohesity/scripts/tree/master/powershell/policyTool), field for field | high -- the script is widely used |
   | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
+  | `cohesity_remote_cluster` register / edit / unregister | published v2 reference for `/remote-clusters` | medium -- spec only |
+  | `cohesity_policy` `replication_targets` | community `policyTool.ps1` (`addreplica`), field for field; the remote cluster's name is looked up for you | high for the policy body; the cluster ID/name come from the spec above |
   | `cohesity_aws_source` register | published v2 reference for `POST /data-protect/sources/registrations` | medium -- spec only |
   | source credential edit (AWS) | `PUT /backupsources/{id}` flow from the community `updateAWSCredentials.py` | medium-high |
   | source credential edit (Azure) | the same flow with the Azure credentials path | **low -- extrapolated** |
@@ -129,8 +135,12 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
     `PUT` of the fetched object with the new credentials merged in is accepted, and the `azure_category` default
     (`AzureStandard`); creating a target with `Strong` encryption may also expect a key-file download that isn't automated
   - policies are read by listing `data-protect/policies` and picking the ID (as `policyTool.ps1` does), not `GET .../{id}`
-  - whether a cluster will refuse to delete a target/source that is still in use (the mock does for targets). A cluster
-    does deny deleting a policy that is in use; the provider surfaces the cluster's error
+  - remote clusters: that `POST /v2/remote-clusters` returns the new `clusterId` (the code falls back to a lookup by node
+    address), that `GET` omits the password and encryption key (the provider keeps them from state either way), that a `PUT`
+    of the fetched object with the new values merged in is accepted, and whether the cluster validates the remote
+    credentials/connectivity at register time
+  - whether a cluster will refuse to delete a target/source/remote cluster that is still in use (the mock does for targets and
+    remote clusters). A cluster does deny deleting a policy that is in use; the provider surfaces the cluster's error
 
 Please try the resources against a throwaway group/source first.
 
@@ -148,6 +158,9 @@ Please try the resources against a throwaway group/source first.
   which breaks protection groups that use it -- read the plan first.
 - External targets: only credentials (keys, service-account key, IAM method) and the incremental/dedup flags edit in
   place; anything else replaces the target. Cloud secrets (source and target) are kept, marked sensitive, in Terraform **state**.
+- Remote clusters: all attributes edit in place; the remote user's password and the replication key are kept (sensitive) in
+  state. A policy's `replication_targets` (like `archival_targets`) is authoritative. Remove a policy's replica before
+  removing the registration it points at, in two applies -- a cluster won't unregister a cluster in use.
 - `data_lock_*` on a policy is a Compliance (WORM) lock that nobody can shorten or remove until it expires.
 - There is no Key Vault integration; export `COHESITY_API_KEY` yourself (e.g. from `az keyvault secret show`).
 
@@ -159,6 +172,6 @@ Please try the resources against a throwaway group/source first.
 - Additive VM-membership resource vs. authoritative group
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases
-- Policy features not modeled yet: log backups, replication targets, blackout windows, CDP
+- Policy features not modeled yet: log backups, cloud replication, data lock on replicas, blackout windows, CDP
 - More external-target types (IBM Cloud Object Storage, NAS, tape); more source types (vCenter, physical, ...)
-- Which resources matter most to real users? (views, remote clusters, ...)
+- Which resources matter most to real users? (views, storage domains, ...)

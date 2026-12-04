@@ -23,7 +23,10 @@ terraform plan                              # clean again: no diff
 ```
 
 Other edits: add/remove entries in `extended_retention` or `archival_targets`, change `schedule_unit`, change `retries`.
-Settings the resource doesn't model (log backups, replication, blackout windows, ...) are left untouched on the cluster.
+Settings the resource doesn't model (log backups, blackout windows, ...) are left untouched on the cluster.
+
+To replicate to another cluster, register it first with `cohesity_remote_cluster` and add a `replication_targets` entry
+(see [`../remote-clusters`](../remote-clusters)).
 
 To archive to an external target, create one first (see [`../external-targets`](../external-targets)), then:
 
