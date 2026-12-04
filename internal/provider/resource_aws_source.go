@@ -56,7 +56,7 @@ func (r *awsSourceResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
 				Computed:      true,
-				Description:   "Protection source ID -- use as `source_id` in `cohesity_aws_protection_group`.",
+				Description:   "Protection source ID -- use as `aws_params.source_id` in `cohesity_protection_group`.",
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{Required: true, PlanModifiers: replace},

@@ -145,7 +145,7 @@ func (d *azureVMDS) Schema(_ context.Context, _ datasource.SchemaRequest, resp *
 			"source_name": schema.StringAttribute{Required: true, Description: "Registered Azure source name in Cohesity."},
 			"vm_name":     schema.StringAttribute{Required: true},
 			"source_id":   schema.Int64Attribute{Computed: true},
-			"object_id":   schema.Int64Attribute{Computed: true, Description: "Pass to `cohesity_protection_group.azure_vm_object_ids`."},
+			"object_id":   schema.Int64Attribute{Computed: true, Description: "Pass to `cohesity_protection_group.azure_params.vm_object_ids`."},
 		},
 	}
 }

@@ -39,8 +39,7 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_aws_source` | Look up a registered AWS source by name (case-insensitive) |
 | data source | `cohesity_aws_vm` | Find an EC2 instance's object ID under an AWS source; exact case-insensitive match, ambiguity is an error |
 | data source | `cohesity_aws_tag` | Resolve a tag name to its ID (walks the source tree to any depth); not-found errors list the tags that exist |
-| resource | `cohesity_protection_group` | Azure (`kNative`) VM groups: create, read, update, delete, import |
-| resource | `cohesity_aws_protection_group` | EC2 groups: named instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative` / `kAgent` / `kSnapshotManager` |
+| resource | `cohesity_protection_group` | One protection group resource for every supported environment. Common settings (name, policy, storage domain, start time, SLAs, pause, indexing) plus `environment = "kAzure"` with `azure_params` (the VMs to protect) or `environment = "kAWS"` with `aws_params` (source, protection type, named EC2 instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative`, `kAgent` and `kSnapshotManager`). Full lifecycle (create, read/refresh, update, delete, import) |
 | data source | `cohesity_external_target` | Look up an external target by name |
 | resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
 | resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
@@ -94,8 +93,8 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
 ## Verification status
 
 - **Tested:** client unit tests (URL building, all three auth methods' headers, token refresh, 404 handling,
-  large-ID precision), plus full Terraform 1.17 cycles for both `cohesity_protection_group` (Azure) and
-  `cohesity_aws_protection_group`, and their data sources: create, no-op re-plan, drift detection, in-place
+  large-ID precision), plus full Terraform 1.17 cycles for `cohesity_protection_group` with both `environment = "kAzure"` and
+  `"kAWS"`, and their data sources: create, no-op re-plan, drift detection, in-place
   update, out-of-band delete then recreate, destroy, the CloudArchiveDirect path (no `storageDomainId` sent),
   and preservation of fields Terraform doesn't manage. For AWS also: nested tag lists round-trip with no diff,
   tags found 3 levels deep, tags-only groups, `protection_type` / `source_id` changes force replacement,
@@ -120,6 +119,7 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
 
   | Resource | Source | Confidence |
   |---|---|---|
+  | `cohesity_protection_group`: the four calls | the [create](https://developers.cohesity.com/v1-cluster-7.5/reference/createprotectiongroup), [get](https://developers.cohesity.com/v1-cluster-7.5/reference/getprotectiongroupbyid), [update](https://developers.cohesity.com/v1-cluster-7.5/reference/updateprotectiongroup) and [delete](https://developers.cohesity.com/v1-cluster-7.5/reference/deleteprotectiongroup) reference pages: `POST /data-protect/protection-groups`, `GET`/`PUT`/`DELETE /data-protect/protection-groups/{id}`, `deleteSnapshots` is a documented delete query parameter | high for the endpoints; the per-environment body fields come from the community scripts and the original HCL modules |
   | `cohesity_policy` create / edit / delete, extended retention, archive targets | community [`policyTool.ps1`](https://github.com/bseltz-cohesity/scripts/tree/master/powershell/policyTool), field for field | high -- the script is widely used |
   | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
   | `cohesity_remote_cluster` register / edit / unregister | published v2 reference for `/remote-clusters` | medium -- spec only |
@@ -139,7 +139,6 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   the HCL sent `{id, name}`. Check `terraform plan` output and the first create on a throwaway group.
 - **Other unverified endpoints/shapes** (the field names for create/update come from public community scripts, a
   working HCL implementation and the published API reference; these did not):
-  - `DELETE v2 data-protect/protection-groups/{id}?deleteSnapshots=`
   - the response shape of `POST v1 /backupsources` (Azure register; the code tries a few places for the ID, then
     looks the source up by subscription ID)
   - the AWS registration response: the code uses `sourceId` as the protection source ID (falling back to a lookup by
@@ -165,7 +164,7 @@ Please try the resources against a throwaway group/source first.
 
 ## Behavior to be aware of
 
-- **The VM list is authoritative.** `cohesity_protection_group` owns the whole `azure_vm_object_ids` set; VMs
+- **The VM list is authoritative.** `cohesity_protection_group` owns the whole `azure_params.vm_object_ids` set; VMs
   added to the group elsewhere are removed on the next apply. (The earlier module-based approach only *added* a
   VM to an existing group.) An additive membership resource is a natural follow-up.
 - Azure groups model `kNative` only; AWS groups support all three protection types. Fields Terraform doesn't
@@ -185,10 +184,34 @@ Please try the resources against a throwaway group/source first.
 - `data_lock_*` on a policy is a Compliance (WORM) lock that nobody can shorten or remove until it expires.
 - There is no Key Vault integration; export `COHESITY_API_KEY` yourself (e.g. from `az keyvault secret show`).
 
+## Path into the official provider
+
+This repository is a proof of concept, not a replacement for the official
+[`cohesity/terraform-provider-cohesity`](https://github.com/cohesity/terraform-provider-cohesity) (published to the Terraform
+Registry). Organizations that only allow official providers need the work to land there: fork it, add the resources, open a
+pull request. Things worth knowing before doing that:
+
+- **What the official provider has today:** backup policy, VMware job/source, GCP and NetApp sources, GCP external target,
+  job run, notification/SMTP/SNMP/syslog settings and NGCE cluster. It has **no** Azure or AWS protection groups, sources for
+  those clouds, remote clusters, replication targets, S3/Azure/other external targets or recovery. This repository covers those.
+- **The framework differs.** The official provider is built on `terraform-plugin-sdk/v2`; this one is on
+  `terraform-plugin-framework`. Either port the resources to SDKv2, or serve both from one provider with
+  [`terraform-plugin-mux`](https://developer.hashicorp.com/terraform/plugin/mux) and write new resources in the framework.
+  Terraform **actions** (the recovery actions here) are only available in the framework.
+- **Contributions:** their [CONTRIBUTING.md](https://github.com/cohesity/terraform-provider-cohesity/blob/master/CONTRIBUTING.md)
+  asks for an issue with a proposal before a major feature, then a pull request.
+- **Resource shape.** The cluster API is organized by object type with create / get / update / delete for each, and the resources
+  here follow that: there is a single `cohesity_protection_group` whose `environment` attribute selects the matching nested
+  settings (`azure_params` or `aws_params`), mirroring the API's one protection-group object with per-environment params.
+  Supporting another environment means adding another nested block, not another resource. (An earlier revision of this
+  repository had a separate `cohesity_aws_protection_group`; it was merged into this one, and Azure's `azure_vm_object_ids`
+  moved to `azure_params.vm_object_ids`.)
+- **Docs and tests.** The official repository generates docs from the schema (`tfplugindocs`) and has acceptance tests; this one
+  has neither yet, only the mock-based runs described above.
+
 ## Roadmap / open questions for discussion
 
-- Should this extend/contribute to the existing `cohesity/cohesity` provider on the Registry rather than live
-  separately? How much of this does that provider already cover?
+- How to get this into the official provider: fork + pull request, with a mux or an SDKv2 port (see above)
 - More actions: run a protection group now, recover files/folders and databases, cancel a recovery
 - Additive VM-membership resource vs. authoritative group
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)

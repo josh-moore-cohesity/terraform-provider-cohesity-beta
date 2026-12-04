@@ -102,7 +102,7 @@ resource "cohesity_azure_source" "main" {
 }
 
 # Protection groups reference the source by ID:
-#   source_id = cohesity_aws_source.prod[0].id    (cohesity_aws_protection_group)
+#   aws_params = { source_id = cohesity_aws_source.prod[0].id, ... }    (cohesity_protection_group)
 output "aws_source_id" {
   value = one(cohesity_aws_source.prod[*].id)
 }

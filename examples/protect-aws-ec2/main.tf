@@ -71,23 +71,27 @@ data "cohesity_aws_tag" "exclude" {
   name        = each.key
 }
 
-resource "cohesity_aws_protection_group" "g" {
+resource "cohesity_protection_group" "g" {
   name              = "tf-ec2-example"
+  environment       = "kAWS"
   policy_id         = data.cohesity_policy.p.id
   storage_domain_id = try(data.cohesity_storage_domain.sd[0].id, null)
-  source_id         = data.cohesity_aws_source.src.id
-  # protection_type = "kNative" (default) | "kAgent" | "kSnapshotManager"
 
-  vm_object_ids = [for v in data.cohesity_aws_vm.vm : v.object_id]
+  aws_params = {
+    source_id = data.cohesity_aws_source.src.id
+    # protection_type = "kNative" (default) | "kAgent" | "kSnapshotManager"
 
-  include_tag_ids = length(var.include_tag_groups) > 0 ? [
-    for g in var.include_tag_groups : [for t in g : data.cohesity_aws_tag.include[t].id]
-  ] : null
-  exclude_tag_ids = length(var.exclude_tag_groups) > 0 ? [
-    for g in var.exclude_tag_groups : [for t in g : data.cohesity_aws_tag.exclude[t].id]
-  ] : null
+    vm_object_ids = [for v in data.cohesity_aws_vm.vm : v.object_id]
+
+    include_tag_ids = length(var.include_tag_groups) > 0 ? [
+      for g in var.include_tag_groups : [for t in g : data.cohesity_aws_tag.include[t].id]
+    ] : null
+    exclude_tag_ids = length(var.exclude_tag_groups) > 0 ? [
+      for g in var.exclude_tag_groups : [for t in g : data.cohesity_aws_tag.exclude[t].id]
+    ] : null
+  }
 }
 
 output "protection_group_id" {
-  value = cohesity_aws_protection_group.g.id
+  value = cohesity_protection_group.g.id
 }

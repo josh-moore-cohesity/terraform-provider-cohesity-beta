@@ -3,19 +3,33 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"terraform-provider-cohesity/internal/client"
 )
 
 var (
-	_ resource.Resource                = &protectionGroup{}
-	_ resource.ResourceWithImportState = &protectionGroup{}
+	_ resource.Resource                   = &protectionGroup{}
+	_ resource.ResourceWithImportState    = &protectionGroup{}
+	_ resource.ResourceWithValidateConfig = &protectionGroup{}
 )
+
+// One protection group resource over the v2 /data-protect/protection-groups API (create, get by id, update, delete).
+// The API puts the settings every group shares at the top level and the environment-specific ones under
+// `<environment>Params`; the schema does the same: `environment` plus `azure_params` or `aws_params`.
+
+var pgEnvironments = []string{"kAzure", "kAWS"}
 
 type protectionGroup struct{ c *client.Client }
 
@@ -24,6 +38,7 @@ func NewProtectionGroupResource() resource.Resource { return &protectionGroup{} 
 type pgModel struct {
 	ID                  types.String `tfsdk:"id"`
 	Name                types.String `tfsdk:"name"`
+	Environment         types.String `tfsdk:"environment"`
 	PolicyID            types.String `tfsdk:"policy_id"`
 	StorageDomainID     types.Int64  `tfsdk:"storage_domain_id"`
 	Description         types.String `tfsdk:"description"`
@@ -36,8 +51,31 @@ type pgModel struct {
 	SLAFullMinutes      types.Int64  `tfsdk:"sla_full_minutes"`
 	SLAIncrMinutes      types.Int64  `tfsdk:"sla_incremental_minutes"`
 	EnableIndexing      types.Bool   `tfsdk:"enable_indexing"`
-	AzureVMObjectIDs    types.Set    `tfsdk:"azure_vm_object_ids"`
 	DeleteSnapshotsOnRM types.Bool   `tfsdk:"delete_snapshots_on_destroy"`
+	AzureParams         types.Object `tfsdk:"azure_params"`
+	AWSParams           types.Object `tfsdk:"aws_params"`
+}
+
+type azureParamsModel struct {
+	VMObjectIDs types.Set `tfsdk:"vm_object_ids"`
+}
+
+type awsParamsModel struct {
+	SourceID       types.Int64  `tfsdk:"source_id"`
+	ProtectionType types.String `tfsdk:"protection_type"`
+	VMObjectIDs    types.Set    `tfsdk:"vm_object_ids"`
+	IncludeTagIDs  types.List   `tfsdk:"include_tag_ids"`
+	ExcludeTagIDs  types.List   `tfsdk:"exclude_tag_ids"`
+}
+
+var azureParamsAttrTypes = map[string]attr.Type{"vm_object_ids": types.SetType{ElemType: types.Int64Type}}
+
+var awsParamsAttrTypes = map[string]attr.Type{
+	"source_id":       types.Int64Type,
+	"protection_type": types.StringType,
+	"vm_object_ids":   types.SetType{ElemType: types.Int64Type},
+	"include_tag_ids": types.ListType{ElemType: tagGroupsType}, // a list of groups, each a list of tag IDs
+	"exclude_tag_ids": types.ListType{ElemType: tagGroupsType},
 }
 
 func (m pgModel) common() pgCommon {
@@ -60,15 +98,53 @@ func (r *protectionGroup) Metadata(_ context.Context, req resource.MetadataReque
 
 func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	attrs := pgCommonAttributes()
-	attrs["azure_vm_object_ids"] = schema.SetAttribute{
-		Required:    true,
-		ElementType: types.Int64Type,
-		Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`.",
+	attrs["environment"] = schema.StringAttribute{
+		Required:      true,
+		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+		Description:   "What the group protects: `kAzure` (Azure VMs; set `azure_params`) or `kAWS` (EC2 instances; set `aws_params`). Cannot be changed.",
+	}
+	attrs["azure_params"] = schema.SingleNestedAttribute{
+		Optional:    true,
+		Description: "Azure VM settings (kNative protection). Required when `environment = \"kAzure\"`, not allowed otherwise.",
+		Attributes: map[string]schema.Attribute{
+			"vm_object_ids": schema.SetAttribute{
+				Required: true, ElementType: types.Int64Type,
+				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative: VMs added to the group outside Terraform are removed on the next apply.",
+			},
+		},
+	}
+	attrs["aws_params"] = schema.SingleNestedAttribute{
+		Optional:    true,
+		Description: "EC2 settings. Required when `environment = \"kAWS\"`, not allowed otherwise. The instance and tag lists are authoritative.",
+		Attributes: map[string]schema.Attribute{
+			"source_id": schema.Int64Attribute{
+				Required:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+				Description:   "ID of the registered AWS protection source (`cohesity_aws_source.x.id` or `data.cohesity_aws_source`). Cannot be changed.",
+			},
+			"protection_type": schema.StringAttribute{
+				Optional: true, Computed: true, Default: stringdefault.StaticString("kNative"),
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description:   "`kNative`, `kAgent` or `kSnapshotManager`. Cannot be changed.",
+			},
+			"vm_object_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: "Object IDs of the EC2 instances to protect (`data.cohesity_aws_vm`). At least one of this or `include_tag_ids` is required.",
+			},
+			"include_tag_ids": schema.ListAttribute{
+				Optional: true, ElementType: tagGroupsType,
+				Description: "Auto-protect by tag. A list of groups of tag IDs (`data.cohesity_aws_tag`): an instance is protected if it matches ALL tags in ANY one group (AND within a group, OR across groups). e.g. `[[1, 2], [3]]` = (1 AND 2) OR 3.",
+			},
+			"exclude_tag_ids": schema.ListAttribute{
+				Optional: true, ElementType: tagGroupsType,
+				Description: "Same shape as `include_tag_ids`; instances matching any group are excluded.",
+			},
+		},
 	}
 	resp.Schema = schema.Schema{
-		Description: "An Azure (kNative) VM protection group (v2 data-protect/protection-groups). " +
-			"The VM list is authoritative: VMs added to the group outside Terraform are removed on the next apply. " +
-			"For AWS use `cohesity_aws_protection_group`.",
+		Description: "A protection group (v2 `/data-protect/protection-groups`: create, get, update, delete). The settings every group shares " +
+			"(name, policy, schedule start, SLAs, ...) are top-level attributes; those specific to what it protects go under " +
+			"`azure_params` (Azure VMs) or `aws_params` (EC2), selected by `environment`. Settings Terraform doesn't manage are preserved on update.",
 		Attributes: attrs,
 	}
 }
@@ -81,24 +157,95 @@ func (r *protectionGroup) ImportState(ctx context.Context, req resource.ImportSt
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 
-// applyManaged overlays Terraform-managed fields onto body (either a fresh
-// map or the group as last returned by the cluster). Fields Terraform doesn't
-// manage (advancedConfigs, per-object settings, ...) are left alone.
-func applyManaged(ctx context.Context, body map[string]any, m pgModel) error {
-	var ids []int64
-	if diags := m.AzureVMObjectIDs.ElementsAs(ctx, &ids, false); diags.HasError() {
-		return fmt.Errorf("reading azure_vm_object_ids: %v", diags)
+// ValidateConfig fails at plan time (not apply time) on a wrong or missing environment block and when nothing would be
+// protected. Anything still unknown is skipped.
+func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m pgModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.Environment.IsUnknown() {
+		return
 	}
-	overlayCommon(body, "kAzure", m.common())
+	env := m.Environment.ValueString()
+	if !inList(env, pgEnvironments...) {
+		resp.Diagnostics.AddAttributeError(path.Root("environment"), "Invalid value",
+			fmt.Sprintf("%q is not valid; use one of: %s", env, strings.Join(pgEnvironments, ", ")))
+		return
+	}
+	block := map[string]struct {
+		name string
+		v    types.Object
+	}{"kAzure": {"azure_params", m.AzureParams}, "kAWS": {"aws_params", m.AWSParams}}
+	for e, b := range block {
+		switch {
+		case e == env && b.v.IsNull():
+			resp.Diagnostics.AddAttributeError(path.Root(b.name), "Missing settings", fmt.Sprintf("%s is required when environment = %q.", b.name, env))
+		case e != env && !b.v.IsNull():
+			resp.Diagnostics.AddAttributeError(path.Root(b.name), "Unexpected settings", fmt.Sprintf("%s can't be set when environment = %q.", b.name, env))
+		}
+	}
+	if env == "kAWS" && !m.AWSParams.IsNull() && !m.AWSParams.IsUnknown() {
+		var a awsParamsModel
+		if m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}).HasError() {
+			return
+		}
+		if a.VMObjectIDs.IsUnknown() || a.IncludeTagIDs.IsUnknown() {
+			return
+		}
+		if (a.VMObjectIDs.IsNull() || len(a.VMObjectIDs.Elements()) == 0) && (a.IncludeTagIDs.IsNull() || len(a.IncludeTagIDs.Elements()) == 0) {
+			resp.Diagnostics.AddAttributeError(path.Root("aws_params").AtName("vm_object_ids"), "Nothing to protect",
+				"Set vm_object_ids and/or include_tag_ids.")
+		}
+		if known(a.ProtectionType) {
+			if _, ok := awsParamKeys[a.ProtectionType.ValueString()]; !ok {
+				resp.Diagnostics.AddAttributeError(path.Root("aws_params").AtName("protection_type"), "Invalid value",
+					"must be kNative, kAgent or kSnapshotManager")
+			}
+		}
+	}
+}
 
-	az := ensureMap(body, "azureParams", map[string]any{})
-	az["protectionType"] = "kNative"
-	native := ensureMap(az, "nativeProtectionTypeParams",
-		map[string]any{"excludeObjectIds": []any{}, "vmTagIds": []any{}, "excludeVmTagIds": []any{}})
-	native["objects"] = mergeObjects(asSlice(native["objects"]), ids)
-
-	idx := ensureMap(native, "indexingPolicy", map[string]any{"includePaths": []any{"/"}, "excludePaths": []any{}})
-	idx["enableIndexing"] = m.EnableIndexing.ValueBool()
+// applyManaged overlays Terraform-managed fields onto body (either a fresh map or the group as last returned by
+// the cluster). Fields Terraform doesn't manage (advancedConfigs, per-object settings, ...) are left alone.
+func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any, m pgModel, isNew bool) error {
+	env := m.Environment.ValueString()
+	overlayCommon(body, env, m.common())
+	switch env {
+	case "kAzure":
+		var az azureParamsModel
+		if d := m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}); d.HasError() {
+			return fmt.Errorf("reading azure_params: %v", d)
+		}
+		var ids []int64
+		if d := az.VMObjectIDs.ElementsAs(ctx, &ids, false); d.HasError() {
+			return fmt.Errorf("reading azure_params.vm_object_ids: %v", d)
+		}
+		applyAzureParams(body, m.EnableIndexing.ValueBool(), ids)
+	case "kAWS":
+		var a awsParamsModel
+		if d := m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}); d.HasError() {
+			return fmt.Errorf("reading aws_params: %v", d)
+		}
+		in := awsInputs{SourceID: a.SourceID.ValueInt64(), ProtectionType: a.ProtectionType.ValueString()}
+		if !a.VMObjectIDs.IsNull() {
+			if d := a.VMObjectIDs.ElementsAs(ctx, &in.VMIDs, false); d.HasError() {
+				return fmt.Errorf("reading aws_params.vm_object_ids: %v", d)
+			}
+		}
+		var err error
+		if in.Include, err = tagGroupsFrom(ctx, a.IncludeTagIDs); err != nil {
+			return fmt.Errorf("reading include_tag_ids: %w", err)
+		}
+		if in.Exclude, err = tagGroupsFrom(ctx, a.ExcludeTagIDs); err != nil {
+			return fmt.Errorf("reading exclude_tag_ids: %w", err)
+		}
+		name := ""
+		if isNew {
+			name = sourceNameByID(ctx, r.c, "kAWS", in.SourceID)
+		}
+		return applyAWSParams(body, m.EnableIndexing.ValueBool(), in, name, isNew)
+	default:
+		return fmt.Errorf("environment must be one of %s, got %q", strings.Join(pgEnvironments, ", "), env)
+	}
 	return nil
 }
 
@@ -109,7 +256,7 @@ func (r *protectionGroup) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 	body := map[string]any{}
-	if err := applyManaged(ctx, body, plan); err != nil {
+	if err := r.applyManaged(ctx, body, plan, true); err != nil {
 		resp.Diagnostics.AddError("Building request failed", err.Error())
 		return
 	}
@@ -151,9 +298,8 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 	st.Priority = types.StringValue(c.Priority)
 	st.QosPolicy = types.StringValue(c.QosPolicy)
 	st.IsPaused = types.BoolValue(c.IsPaused)
-	// The cluster keeps returning a stale storageDomainId after a group moves
-	// to a CloudArchiveDirect policy, so only trust it if config already has
-	// one (or we're importing).
+	// The cluster keeps returning a stale storageDomainId after a group moves to a CloudArchiveDirect policy,
+	// so only trust it if config already has one (or we're importing).
 	if c.StorageDomainID != nil && (importing || !st.StorageDomainID.IsNull()) {
 		st.StorageDomainID = types.Int64Value(*c.StorageDomainID)
 	}
@@ -169,16 +315,72 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 	if c.TimeZone != "" {
 		st.TimeZone = types.StringValue(c.TimeZone)
 	}
-
-	native := dig(g, "azureParams", "nativeProtectionTypeParams")
-	if b, ok := dig(native, "indexingPolicy", "enableIndexing").(bool); ok {
-		st.EnableIndexing = types.BoolValue(b)
-	}
-	set, diags := types.SetValueFrom(ctx, types.Int64Type, idsOf(asSlice(dig(native, "objects"))))
-	resp.Diagnostics.Append(diags...)
-	st.AzureVMObjectIDs = set
 	if st.DeleteSnapshotsOnRM.IsNull() {
 		st.DeleteSnapshotsOnRM = types.BoolValue(false)
+	}
+
+	env := asString(g["environment"])
+	if env != "" {
+		st.Environment = types.StringValue(env)
+	}
+	switch st.Environment.ValueString() {
+	case "kAzure":
+		native := dig(g, "azureParams", "nativeProtectionTypeParams")
+		if b, ok := dig(native, "indexingPolicy", "enableIndexing").(bool); ok {
+			st.EnableIndexing = types.BoolValue(b)
+		}
+		set, d := types.SetValueFrom(ctx, types.Int64Type, idsOf(asSlice(dig(native, "objects"))))
+		resp.Diagnostics.Append(d...)
+		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set})
+		resp.Diagnostics.Append(d...)
+		st.AzureParams = obj
+		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)
+	case "kAWS":
+		var prior awsParamsModel
+		if !st.AWSParams.IsNull() {
+			resp.Diagnostics.Append(st.AWSParams.As(ctx, &prior, basetypes.ObjectAsOptions{})...)
+		} else {
+			prior = awsParamsModel{
+				VMObjectIDs: types.SetNull(types.Int64Type), IncludeTagIDs: types.ListNull(tagGroupsType), ExcludeTagIDs: types.ListNull(tagGroupsType),
+			}
+		}
+		ptype := asString(dig(g, "awsParams", "protectionType"))
+		if ptype == "" {
+			ptype = "kNative"
+		}
+		p := dig(g, "awsParams", awsParamKeys[ptype])
+		a := awsParamsModel{SourceID: prior.SourceID, ProtectionType: types.StringValue(ptype), VMObjectIDs: prior.VMObjectIDs}
+		if sid, ok := asInt64(dig(p, "sourceId")); ok {
+			a.SourceID = types.Int64Value(sid)
+		}
+		if b, ok := dig(p, "indexingPolicy", "enableIndexing").(bool); ok {
+			st.EnableIndexing = types.BoolValue(b)
+		}
+		ids := idsOf(asSlice(dig(p, "objects")))
+		if len(ids) == 0 && prior.VMObjectIDs.IsNull() {
+			a.VMObjectIDs = types.SetNull(types.Int64Type)
+		} else {
+			set, d := types.SetValueFrom(ctx, types.Int64Type, ids)
+			resp.Diagnostics.Append(d...)
+			a.VMObjectIDs = set
+		}
+		var err error
+		if a.IncludeTagIDs, err = tagGroupsToList(ctx, parseTagGroups(dig(p, "vmTagIds")), prior.IncludeTagIDs); err != nil {
+			resp.Diagnostics.AddError("Reading include tags failed", err.Error())
+		}
+		if a.ExcludeTagIDs, err = tagGroupsToList(ctx, parseTagGroups(dig(p, "excludeVmTagIds")), prior.ExcludeTagIDs); err != nil {
+			resp.Diagnostics.AddError("Reading exclude tags failed", err.Error())
+		}
+		obj, d := types.ObjectValueFrom(ctx, awsParamsAttrTypes, a)
+		resp.Diagnostics.Append(d...)
+		st.AWSParams = obj
+		st.AzureParams = types.ObjectNull(azureParamsAttrTypes)
+	default:
+		resp.Diagnostics.AddError("Unsupported protection group", fmt.Sprintf("group %s has environment %q, which this provider doesn't manage yet (supported: %s)",
+			st.ID.ValueString(), st.Environment.ValueString(), strings.Join(pgEnvironments, ", ")))
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &st)...)
 }
@@ -196,7 +398,7 @@ func (r *protectionGroup) Update(ctx context.Context, req resource.UpdateRequest
 		resp.Diagnostics.AddError("Reading protection group before update failed", err.Error())
 		return
 	}
-	if err := applyManaged(ctx, body, plan); err != nil {
+	if err := r.applyManaged(ctx, body, plan, false); err != nil {
 		resp.Diagnostics.AddError("Building request failed", err.Error())
 		return
 	}

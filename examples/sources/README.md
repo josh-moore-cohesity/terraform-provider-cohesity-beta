@@ -22,7 +22,7 @@ export TF_VAR_azure_application_key=...
 terraform apply -var register_azure=true -var azure_subscription_id=... -var azure_application_id=... -var azure_tenant_id=...
 ```
 
-The output `aws_source_id` / `azure_source_id` is what `cohesity_aws_protection_group.source_id` takes.
+The output `aws_source_id` / `azure_source_id` is what `cohesity_protection_group`'s `aws_params.source_id` takes.
 
 ## Edit
 

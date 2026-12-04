@@ -151,7 +151,7 @@ func (p *CohesityProvider) Actions(_ context.Context) []func() action.Action {
 func (p *CohesityProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewProtectionGroupResource,
-		NewAWSProtectionGroupResource,
+
 		NewAzureSourceResource,
 		NewAWSSourceResource,
 		NewPolicyResource,

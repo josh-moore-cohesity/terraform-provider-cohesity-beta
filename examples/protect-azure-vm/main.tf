@@ -41,10 +41,14 @@ data "cohesity_azure_vm" "vm" {
 }
 
 resource "cohesity_protection_group" "g" {
-  name                = "tf-${var.vm_name}"
-  policy_id           = data.cohesity_policy.p.id
-  storage_domain_id   = try(data.cohesity_storage_domain.sd[0].id, null)
-  azure_vm_object_ids = [data.cohesity_azure_vm.vm.object_id]
+  name              = "tf-${var.vm_name}"
+  environment       = "kAzure"
+  policy_id         = data.cohesity_policy.p.id
+  storage_domain_id = try(data.cohesity_storage_domain.sd[0].id, null)
+
+  azure_params = {
+    vm_object_ids = [data.cohesity_azure_vm.vm.object_id]
+  }
 }
 
 output "protection_group_id" {
