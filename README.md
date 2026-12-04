@@ -34,14 +34,18 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_policy` | Look up by name; exposes `is_cloud_archive_direct` |
 | data source | `cohesity_storage_domain` | Look up by name |
 | data source | `cohesity_azure_vm` | Find a VM's object ID under a registered Azure source |
+| data source | `cohesity_aws_source` | Look up a registered AWS source by name (case-insensitive) |
+| data source | `cohesity_aws_vm` | Find an EC2 instance's object ID under an AWS source; exact case-insensitive match, ambiguity is an error |
+| data source | `cohesity_aws_tag` | Resolve a tag name to its ID (walks the source tree to any depth); not-found errors list the tags that exist |
 | resource | `cohesity_protection_group` | Azure (`kNative`) VM groups: create, read, update, delete, import |
+| resource | `cohesity_aws_protection_group` | EC2 groups: named instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative` / `kAgent` / `kSnapshotManager` |
 | resource | `cohesity_azure_source` | Register an Azure subscription as a source |
 
 ```
 main.go
 internal/client/      HTTP client: auth, v1/v2 URL rules, error types (unit-tested)
 internal/provider/    provider, resources, data sources
-examples/             example configuration
+examples/             protect-azure-vm/, protect-aws-ec2/
 ```
 
 ## Try it locally
@@ -74,12 +78,22 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
 ## Verification status
 
 - **Tested:** client unit tests (URL building, all three auth methods' headers, token refresh, 404 handling,
-  large-ID precision), plus a full Terraform 1.17 cycle for `cohesity_protection_group` and the three data
-  sources: create, no-op re-plan, drift detection, in-place update, out-of-band delete then recreate, destroy,
-  the CloudArchiveDirect path (no `storageDomainId` sent), and preservation of fields Terraform doesn't manage.
-  **This was run against a mock API, not a real cluster.** A mock only proves the provider's own logic; it
-  can't catch a wrong endpoint or field name.
+  large-ID precision), plus full Terraform 1.17 cycles for both `cohesity_protection_group` (Azure) and
+  `cohesity_aws_protection_group`, and their data sources: create, no-op re-plan, drift detection, in-place
+  update, out-of-band delete then recreate, destroy, the CloudArchiveDirect path (no `storageDomainId` sent),
+  and preservation of fields Terraform doesn't manage. For AWS also: nested tag lists round-trip with no diff,
+  tags found 3 levels deep, tags-only groups, `protection_type` / `source_id` changes force replacement,
+  `terraform import` followed by a zero-diff plan, the ambiguous-VM / ambiguous-tag / tag-not-found errors,
+  and "nothing to protect" caught at plan time.
+  **All of this was run against a mock API I wrote, not a real cluster.** A mock only proves the provider's own
+  logic; it can't catch a wrong endpoint or field name.
 - **Not exercised at all:** `cohesity_azure_source`.
+- **AWS-specific caveats.** The AWS field names follow the community `protectEC2VMs.ps1` script, but the
+  EC2 side was untested even in the HCL modules this was ported from. Specifically unverified: that the v2
+  object search returns EC2 objects shaped like Azure's (`objectProtectionInfos[0].objectId`), how AWS tags
+  appear in the `protectionSources` tree (assumed `awsProtectionSource.type == "kTag"`), and the
+  `vmTagIds` / `excludeVmTagIds` shapes (taken from the VMware script). New objects are sent as `{id}` only;
+  the HCL sent `{id, name}`. Check `terraform plan` output and the first create on a throwaway group.
 - **Unverified endpoints/shapes** (the field names for create/update come from public community scripts and a
   working HCL implementation; these did not):
   - `DELETE v2 data-protect/protection-groups/{id}?deleteSnapshots=`
@@ -94,8 +108,10 @@ Please try the resources against a throwaway group/source first.
 - **The VM list is authoritative.** `cohesity_protection_group` owns the whole `azure_vm_object_ids` set; VMs
   added to the group elsewhere are removed on the next apply. (The earlier module-based approach only *added* a
   VM to an existing group.) An additive membership resource is a natural follow-up.
-- Only Azure `kNative` groups are modeled. Fields Terraform doesn't manage (advanced configs, per-object
-  settings) are preserved on update.
+- Azure groups model `kNative` only; AWS groups support all three protection types. Fields Terraform doesn't
+  manage (advanced configs, per-object settings) are preserved on update. For AWS, the tag lists are authoritative
+  too (the HCL module only ever appended tag groups), and VM names/tags are resolved with data sources rather than
+  inside the resource. New AWS groups get the script's standard file-indexing exclusion list.
 - Every `cohesity_azure_source` argument forces replacement (no known update endpoint). Rotating the
   application key will unregister and re-register the source -- read the plan first.
 - There is no Key Vault integration; export `COHESITY_API_KEY` yourself (e.g. from `az keyvault secret show`).
@@ -104,7 +120,7 @@ Please try the resources against a throwaway group/source first.
 
 - Should this extend/contribute to the existing `cohesity/cohesity` provider on the Registry rather than live
   separately? How much of this does that provider already cover?
-- AWS (EC2) protection groups; recovery as a Terraform **action** (a one-shot rather than a stateful resource)
+- Recovery as a Terraform **action** (a one-shot rather than a stateful resource)
 - Additive VM-membership resource vs. authoritative group
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases

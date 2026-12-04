@@ -141,6 +141,7 @@ func (p *CohesityProvider) Configure(ctx context.Context, req provider.Configure
 func (p *CohesityProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewProtectionGroupResource,
+		NewAWSProtectionGroupResource,
 		NewAzureSourceResource,
 	}
 }
@@ -150,5 +151,8 @@ func (p *CohesityProvider) DataSources(_ context.Context) []func() datasource.Da
 		NewPolicyDataSource,
 		NewStorageDomainDataSource,
 		NewAzureVMDataSource,
+		NewAWSSourceDataSource,
+		NewAWSVMDataSource,
+		NewAWSTagDataSource,
 	}
 }

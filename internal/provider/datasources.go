@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -160,7 +161,7 @@ func (d *azureVMDS) Read(ctx context.Context, req datasource.ReadRequest, resp *
 		return
 	}
 
-	srcID, err := findAzureSourceID(ctx, d.c, m.SourceName.ValueString())
+	srcID, err := findSourceID(ctx, d.c, "kAzure", m.SourceName.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Azure source lookup failed", err.Error())
 		return
@@ -195,19 +196,34 @@ func (d *azureVMDS) Read(ctx context.Context, req datasource.ReadRequest, resp *
 		fmt.Sprintf("no Azure VM named %q under source %q", m.VMName.ValueString(), m.SourceName.ValueString()))
 }
 
-// findAzureSourceID returns the protection-source ID of a registered Azure
-// source by its name (v1 protectionSources/registrationInfo).
-func findAzureSourceID(ctx context.Context, c *client.Client, name string) (int64, error) {
+// findSourceID returns the protection-source ID of a registered source in the
+// given environment (kAzure, kAWS, ...) by name, case-insensitively
+// (v1 protectionSources/registrationInfo).
+func findSourceID(ctx context.Context, c *client.Client, env, name string) (int64, error) {
 	var out map[string]any
-	if err := c.Do(ctx, "GET", "v1", "protectionSources/registrationInfo?environments=kAzure", nil, &out); err != nil {
+	if err := c.Do(ctx, "GET", "v1", "protectionSources/registrationInfo?environments="+env, nil, &out); err != nil {
 		return 0, err
 	}
 	for _, n := range asSlice(out["rootNodes"]) {
-		if asString(dig(n, "rootNode", "name")) == name {
+		if strings.EqualFold(asString(dig(n, "rootNode", "name")), name) {
 			if id, ok := asInt64(dig(n, "rootNode", "id")); ok {
 				return id, nil
 			}
 		}
 	}
-	return 0, fmt.Errorf("no registered Azure source named %q", name)
+	return 0, fmt.Errorf("no registered %s source named %q", env, name)
+}
+
+// sourceNameByID is best-effort: "" if it can't be determined.
+func sourceNameByID(ctx context.Context, c *client.Client, env string, id int64) string {
+	var out map[string]any
+	if err := c.Do(ctx, "GET", "v1", "protectionSources/registrationInfo?environments="+env, nil, &out); err != nil {
+		return ""
+	}
+	for _, n := range asSlice(out["rootNodes"]) {
+		if got, ok := asInt64(dig(n, "rootNode", "id")); ok && got == id {
+			return asString(dig(n, "rootNode", "name"))
+		}
+	}
+	return ""
 }
