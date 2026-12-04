@@ -41,14 +41,21 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_aws_tag` | Resolve a tag name to its ID (walks the source tree to any depth); not-found errors list the tags that exist |
 | resource | `cohesity_protection_group` | Azure (`kNative`) VM groups: create, read, update, delete, import |
 | resource | `cohesity_aws_protection_group` | EC2 groups: named instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative` / `kAgent` / `kSnapshotManager` |
-| resource | `cohesity_azure_source` | Register an Azure subscription as a source |
+| data source | `cohesity_external_target` | Look up an external target by name |
+| resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
+| resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
+| resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets |
+| resource | `cohesity_external_target` | Archival or tiering target on AWS S3, Azure blob, Google Cloud Storage (GCS), S3-compatible object stores or Oracle object storage |
 
 ```
 main.go
 internal/client/      HTTP client: auth, v1/v2 URL rules, error types (unit-tested)
 internal/provider/    provider, resources, data sources
-examples/             protect-azure-vm/, protect-aws-ec2/
+examples/             protect-azure-vm/  protect-aws-ec2/  policies/  sources/  external-targets/
 ```
+
+The `policies/`, `sources/` and `external-targets/` examples each have their own README walking through
+create -> edit -> delete, and say which edits happen in place and which replace the object.
 
 ## Try it locally
 
@@ -89,19 +96,41 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   and "nothing to protect" caught at plan time.
   **All of this was run against a mock API I wrote, not a real cluster.** A mock only proves the provider's own
   logic; it can't catch a wrong endpoint or field name.
-- **Not exercised at all:** `cohesity_azure_source`.
+- **Also tested the same way (mock API only):** the `policies/`, `sources/` and `external-targets/` examples:
+  create, no-op re-plan, in-place edits (retention, extended retention, adding/removing an archive target,
+  credential rotation on sources and targets), forced replacement (rename, bucket change), a replace being
+  refused by the mock while a policy still uses the target, out-of-band deletes recreated on the next plan, and
+  destroy ordering. The request bodies were checked against the sources below.
+- **Where the new request bodies come from** (none were run against a real cluster):
+
+  | Resource | Source | Confidence |
+  |---|---|---|
+  | `cohesity_policy` create / edit / delete, extended retention, archive targets | community [`policyTool.ps1`](https://github.com/bseltz-cohesity/scripts/tree/master/powershell/policyTool), field for field | high -- the script is widely used |
+  | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
+  | `cohesity_aws_source` register | published v2 reference for `POST /data-protect/sources/registrations` | medium -- spec only |
+  | source credential edit (AWS) | `PUT /backupsources/{id}` flow from the community `updateAWSCredentials.py` | medium-high |
+  | source credential edit (Azure) | the same flow with the Azure credentials path | **low -- extrapolated** |
+  | source unregister | `DELETE protectionSources/{id}`, as in the community `unregisterProtectionSource.ps1` | high |
+
 - **AWS-specific caveats.** The AWS field names follow the community `protectEC2VMs.ps1` script, but the
   EC2 side was untested even in the HCL modules this was ported from. Specifically unverified: that the v2
   object search returns EC2 objects shaped like Azure's (`objectProtectionInfos[0].objectId`), how AWS tags
   appear in the `protectionSources` tree (assumed `awsProtectionSource.type == "kTag"`), and the
   `vmTagIds` / `excludeVmTagIds` shapes (taken from the VMware script). New objects are sent as `{id}` only;
   the HCL sent `{id, name}`. Check `terraform plan` output and the first create on a throwaway group.
-- **Unverified endpoints/shapes** (the field names for create/update come from public community scripts and a
-  working HCL implementation; these did not):
+- **Other unverified endpoints/shapes** (the field names for create/update come from public community scripts, a
+  working HCL implementation and the published API reference; these did not):
   - `DELETE v2 data-protect/protection-groups/{id}?deleteSnapshots=`
-  - `DELETE v1 protectionSources/{id}` to unregister a source
-  - the response shape of `POST v1 /backupsources` (the code tries a few places for the ID, then looks the
-    source up by subscription ID)
+  - the response shape of `POST v1 /backupsources` (Azure register; the code tries a few places for the ID, then
+    looks the source up by subscription ID)
+  - the AWS registration response: the code uses `sourceId` as the protection source ID (falling back to a lookup by
+    name), and assumes it is the same ID `registrationInfo` and protection groups use
+  - external targets: that `GET` omits the secret keys (the provider keeps them from state either way), that a
+    `PUT` of the fetched object with the new credentials merged in is accepted, and the `azure_category` default
+    (`AzureStandard`); creating a target with `Strong` encryption may also expect a key-file download that isn't automated
+  - policies are read by listing `data-protect/policies` and picking the ID (as `policyTool.ps1` does), not `GET .../{id}`
+  - whether a cluster will refuse to delete a target/source that is still in use (the mock does for targets). A cluster
+    does deny deleting a policy that is in use; the provider surfaces the cluster's error
 
 Please try the resources against a throwaway group/source first.
 
@@ -114,8 +143,12 @@ Please try the resources against a throwaway group/source first.
   manage (advanced configs, per-object settings) are preserved on update. For AWS, the tag lists are authoritative
   too (the HCL module only ever appended tag groups), and VM names/tags are resolved with data sources rather than
   inside the resource. New AWS groups get the script's standard file-indexing exclusion list.
-- Every `cohesity_azure_source` argument forces replacement (no known update endpoint). Rotating the
-  application key will unregister and re-register the source -- read the plan first.
+- Sources: credentials (AWS access/secret key; Azure application ID, tenant ID and secret) edit **in place**.
+  Changing a source's name, ARN, auth method or subscription ID **replaces** it (unregister, then re-register),
+  which breaks protection groups that use it -- read the plan first.
+- External targets: only credentials (keys, service-account key, IAM method) and the incremental/dedup flags edit in
+  place; anything else replaces the target. Cloud secrets (source and target) are kept, marked sensitive, in Terraform **state**.
+- `data_lock_*` on a policy is a Compliance (WORM) lock that nobody can shorten or remove until it expires.
 - There is no Key Vault integration; export `COHESITY_API_KEY` yourself (e.g. from `az keyvault secret show`).
 
 ## Roadmap / open questions for discussion
@@ -126,4 +159,6 @@ Please try the resources against a throwaway group/source first.
 - Additive VM-membership resource vs. authoritative group
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases
-- Which resources matter most to real users? (policies, sources, views, remote clusters, ...)
+- Policy features not modeled yet: log backups, replication targets, blackout windows, CDP
+- More external-target types (IBM Cloud Object Storage, NAS, tape); more source types (vCenter, physical, ...)
+- Which resources matter most to real users? (views, remote clusters, ...)

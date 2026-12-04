@@ -42,19 +42,20 @@ func (r *azureSource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 	resp.Schema = schema.Schema{
 		Description: "Registers an Azure subscription as a protection source (POST v1 /backupsources). " +
 			"Requires an Azure AD App Registration with a client secret. " +
-			"WARNING: changing any argument forces replacement, which unregisters the source -- " +
-			"check `terraform plan` before rotating the application key.",
+			"The App Registration's application ID, tenant ID and secret can be edited in place; " +
+			"changing the subscription ID replaces (unregisters, then re-registers) the source.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"subscription_id": schema.StringAttribute{Required: true, PlanModifiers: replace},
-			"application_id":  schema.StringAttribute{Required: true, PlanModifiers: replace},
-			"tenant_id":       schema.StringAttribute{Required: true, PlanModifiers: replace},
+			"application_id":  schema.StringAttribute{Required: true, Description: "Editable in place."},
+			"tenant_id":       schema.StringAttribute{Required: true, Description: "Editable in place."},
 			"application_key": schema.StringAttribute{
-				Required: true, Sensitive: true, PlanModifiers: replace,
-				Description: "Client secret of the App Registration. Never returned by the API, so it is kept from config/state.",
+				Required: true, Sensitive: true,
+				Description: "Client secret of the App Registration. Editable in place (e.g. to rotate it). Never returned by the API; " +
+					"stored (marked sensitive) in Terraform state.",
 			},
 		},
 	}
@@ -171,9 +172,32 @@ func (r *azureSource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	resp.State.RemoveResource(ctx) // unregistered out-of-band
 }
 
-// Update is never reached: every argument is RequiresReplace.
-func (r *azureSource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("Update not supported", "all azure_source arguments force replacement")
+// Update edits the App Registration credentials in place, using the same
+// GET-hierarchy / change-credentials / PUT /backupsources/{id} flow the community
+// updateAWSCredentials.py uses for AWS (the credentials path mirrors the create body).
+func (r *azureSource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, st azureSourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &st)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	err := updateSourceCredentials(ctx, r.c, st.ID.ValueInt64(), func(info map[string]any) error {
+		creds, _ := dig(info, "credentials", "cloudCredentials", "azureCredentials").(map[string]any)
+		if creds == nil {
+			return fmt.Errorf("source has no cloudCredentials.azureCredentials to update")
+		}
+		creds["applicationId"] = plan.ApplicationID.ValueString()
+		creds["tenantId"] = plan.TenantID.ValueString()
+		creds["applicationKey"] = plan.ApplicationKey.ValueString()
+		return nil
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("Updating Azure source credentials failed", err.Error())
+		return
+	}
+	plan.ID = st.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *azureSource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -182,8 +206,7 @@ func (r *azureSource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Same call the community unregisterSource.ps1 makes.
-	if err := r.c.Do(ctx, "DELETE", "v1", fmt.Sprintf("protectionSources/%d", st.ID.ValueInt64()), nil, nil); err != nil && !client.IsNotFound(err) {
+	if err := unregisterSource(ctx, r.c, st.ID.ValueInt64()); err != nil {
 		resp.Diagnostics.AddError("Unregistering Azure source failed", err.Error())
 	}
 }

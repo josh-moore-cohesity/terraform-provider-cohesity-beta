@@ -143,6 +143,9 @@ func (p *CohesityProvider) Resources(_ context.Context) []func() resource.Resour
 		NewProtectionGroupResource,
 		NewAWSProtectionGroupResource,
 		NewAzureSourceResource,
+		NewAWSSourceResource,
+		NewPolicyResource,
+		NewExternalTargetResource,
 	}
 }
 
@@ -154,5 +157,6 @@ func (p *CohesityProvider) DataSources(_ context.Context) []func() datasource.Da
 		NewAWSSourceDataSource,
 		NewAWSVMDataSource,
 		NewAWSTagDataSource,
+		NewExternalTargetDataSource,
 	}
 }
