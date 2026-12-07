@@ -37,7 +37,7 @@ var tagGroupsType = types.ListType{ElemType: types.Int64Type}
 type awsInputs struct {
 	SourceID       int64
 	ProtectionType string
-	VMIDs          []int64
+	VMIDs          *[]int64 // nil -> instances are not managed (cohesity_protection_group_member owns them)
 	Include        [][]int64
 	Exclude        [][]int64
 	ExcludeIDs     *[]int64 // nil -> leave the cluster's value alone
@@ -94,9 +94,11 @@ func awsInputsFromModel(ctx context.Context, a awsParamsModel) (awsInputs, error
 		in.ProtectionType = "kNative"
 	}
 	if !a.VMObjectIDs.IsNull() {
-		if d := a.VMObjectIDs.ElementsAs(ctx, &in.VMIDs, false); d.HasError() {
+		ids := []int64{}
+		if d := a.VMObjectIDs.ElementsAs(ctx, &ids, false); d.HasError() {
 			return in, fmt.Errorf("reading aws_params.vm_object_ids: %v", d)
 		}
+		in.VMIDs = &ids
 	}
 	var err error
 	if in.Include, err = tagGroupsFrom(ctx, a.IncludeTagIDs); err != nil {
@@ -140,11 +142,15 @@ func validateAWSInputs(in awsInputs) error {
 	if t == "kAgent" && (len(in.Include) > 0 || len(in.Exclude) > 0) {
 		return fmt.Errorf("include_tag_ids / exclude_tag_ids are not available for kAgent; list the instances in vm_object_ids")
 	}
-	if t == "kAgent" && len(in.VMIDs) == 0 {
-		return fmt.Errorf("kAgent needs vm_object_ids (the API requires at least the objects list)")
-	}
-	if len(in.VMIDs) == 0 && len(in.Include) == 0 {
-		return fmt.Errorf("nothing to protect: set vm_object_ids and/or include_tag_ids")
+	// vm_object_ids omitted means cohesity_protection_group_member resources own the instances, so an empty
+	// selection is legitimate; an explicit (possibly empty) list is checked.
+	if in.VMIDs != nil {
+		if t == "kAgent" && len(*in.VMIDs) == 0 {
+			return fmt.Errorf("kAgent needs vm_object_ids (the API requires at least the objects list)")
+		}
+		if len(*in.VMIDs) == 0 && len(in.Include) == 0 {
+			return fmt.Errorf("nothing to protect: set vm_object_ids and/or include_tag_ids")
+		}
 	}
 	for _, g := range append(append([][]int64{}, in.Include...), in.Exclude...) {
 		if len(g) == 0 {
@@ -187,7 +193,11 @@ func applyAWSParams(body map[string]any, enableIndexing bool, in awsInputs, sour
 	aws := ensureMap(body, "awsParams", map[string]any{})
 	aws["protectionType"] = in.ProtectionType
 	p := ensureMap(aws, key, map[string]any{})
-	p["objects"] = mergeObjects(asSlice(p["objects"]), in.VMIDs)
+	if in.VMIDs != nil {
+		p["objects"] = mergeObjects(asSlice(p["objects"]), *in.VMIDs)
+	} else if _, ok := p["objects"]; !ok {
+		p["objects"] = []any{}
+	}
 	p["sourceId"] = in.SourceID
 	if sourceName != "" {
 		p["sourceName"] = sourceName
@@ -225,13 +235,18 @@ func applyAWSParams(body map[string]any, enableIndexing bool, in awsInputs, sour
 	return nil
 }
 
-// applyAzureParams overlays the managed Azure fields (kNative VM protection) onto body.
-func applyAzureParams(body map[string]any, enableIndexing bool, vmIDs []int64, excludeIDs *[]int64) {
+// applyAzureParams overlays the managed Azure fields (kNative VM protection) onto body. vmIDs nil leaves the
+// group's VM list alone (cohesity_protection_group_member owns it).
+func applyAzureParams(body map[string]any, enableIndexing bool, vmIDs *[]int64, excludeIDs *[]int64) {
 	az := ensureMap(body, "azureParams", map[string]any{})
 	az["protectionType"] = "kNative"
 	native := ensureMap(az, "nativeProtectionTypeParams",
 		map[string]any{"excludeObjectIds": []any{}, "vmTagIds": []any{}, "excludeVmTagIds": []any{}})
-	native["objects"] = mergeObjects(asSlice(native["objects"]), vmIDs)
+	if vmIDs != nil {
+		native["objects"] = mergeObjects(asSlice(native["objects"]), *vmIDs)
+	} else if _, ok := native["objects"]; !ok {
+		native["objects"] = []any{}
+	}
 	if excludeIDs != nil {
 		native["excludeObjectIds"] = append([]int64{}, *excludeIDs...)
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -124,8 +125,9 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 		Description: "Azure VM settings (kNative protection). Required when `environment = \"kAzure\"`, not allowed otherwise.",
 		Attributes: map[string]schema.Attribute{
 			"vm_object_ids": schema.SetAttribute{
-				Required: true, ElementType: types.Int64Type,
-				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative: VMs added to the group outside Terraform are removed on the next apply.",
+				Optional: true, ElementType: types.Int64Type,
+				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative when set: VMs added to the group outside Terraform are removed on the next apply. " +
+					"Leave it out to not manage the VM list, e.g. when `cohesity_protection_group_member` resources add the VMs (do not use both on one group).",
 			},
 			"exclude_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
@@ -149,7 +151,8 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"vm_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
-				Description: "Object IDs of the EC2 instances to protect (`data.cohesity_aws_vm`). At least one of this or `include_tag_ids` is required.",
+				Description: "Object IDs of the EC2 instances to protect (`data.cohesity_aws_vm`). Authoritative when set; a set list needs at least one instance unless `include_tag_ids` is set. " +
+					"Leave it out to not manage the instance list, e.g. when `cohesity_protection_group_member` resources add the instances (do not use both on one group).",
 			},
 			"include_tag_ids": schema.ListAttribute{
 				Optional: true, ElementType: tagGroupsType,
@@ -255,9 +258,13 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 		if d := m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}); d.HasError() {
 			return fmt.Errorf("reading azure_params: %v", d)
 		}
-		var ids []int64
-		if d := az.VMObjectIDs.ElementsAs(ctx, &ids, false); d.HasError() {
-			return fmt.Errorf("reading azure_params.vm_object_ids: %v", d)
+		var ids *[]int64 // nil when omitted: the VM list is not managed
+		if !az.VMObjectIDs.IsNull() {
+			x := []int64{}
+			if d := az.VMObjectIDs.ElementsAs(ctx, &x, false); d.HasError() {
+				return fmt.Errorf("reading azure_params.vm_object_ids: %v", d)
+			}
+			ids = &x
 		}
 		var excl *[]int64
 		if !az.ExcludeObjectIDs.IsNull() {
@@ -368,11 +375,17 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		if b, ok := dig(native, "indexingPolicy", "enableIndexing").(bool); ok {
 			st.EnableIndexing = types.BoolValue(b)
 		}
-		set, d := types.SetValueFrom(ctx, types.Int64Type, idsOf(asSlice(dig(native, "objects"))))
-		resp.Diagnostics.Append(d...)
-		priorAz := azureParamsModel{ExcludeObjectIDs: types.SetNull(types.Int64Type)}
+		priorAz := azureParamsModel{VMObjectIDs: types.SetNull(types.Int64Type), ExcludeObjectIDs: types.SetNull(types.Int64Type)}
 		if !st.AzureParams.IsNull() {
 			resp.Diagnostics.Append(st.AzureParams.As(ctx, &priorAz, basetypes.ObjectAsOptions{})...)
+		}
+		// A null vm_object_ids means "not managed" (members own the list): keep it null so it never shows as drift.
+		// On import there is no prior state, so the cluster's list is taken.
+		set := types.SetNull(types.Int64Type)
+		if importing || !priorAz.VMObjectIDs.IsNull() {
+			var sd diag.Diagnostics
+			set, sd = types.SetValueFrom(ctx, types.Int64Type, idsOf(asSlice(dig(native, "objects"))))
+			resp.Diagnostics.Append(sd...)
 		}
 		excl, err := optIDs(ctx, priorAz.ExcludeObjectIDs, idsOfInts(asSlice(dig(native, "excludeObjectIds"))))
 		if err != nil {
@@ -405,7 +418,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 			st.EnableIndexing = types.BoolValue(b)
 		}
 		ids := idsOf(asSlice(dig(p, "objects")))
-		if len(ids) == 0 && prior.VMObjectIDs.IsNull() {
+		if prior.VMObjectIDs.IsNull() && (len(ids) == 0 || !importing) { // null = not managed; see the Azure case
 			a.VMObjectIDs = types.SetNull(types.Int64Type)
 		} else {
 			set, d := types.SetValueFrom(ctx, types.Int64Type, ids)
@@ -447,7 +460,9 @@ func (r *protectionGroup) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// PUT replaces the whole object, so start from what the cluster has now.
+	// PUT replaces the whole object, so start from what the cluster has now. The lock keeps a concurrent
+	// cohesity_protection_group_member from slipping a change in between this GET and the PUT.
+	defer lockGroup(st.ID.ValueString())()
 	var body map[string]any
 	if err := r.c.Do(ctx, "GET", "v2", "data-protect/protection-groups/"+st.ID.ValueString(), nil, &body); err != nil {
 		resp.Diagnostics.AddError("Reading protection group before update failed", err.Error())

@@ -205,9 +205,22 @@ file-indexing exclusion list sent for new `kNative`/`kAgent` groups is the commu
 
 ## Behavior to be aware of
 
-- **The VM list is authoritative.** `cohesity_protection_group` owns the whole `azure_params.vm_object_ids` set; VMs
-  added to the group elsewhere are removed on the next apply. (The earlier module-based approach only *added* a
-  VM to an existing group.) An additive membership resource is a natural follow-up.
+- **The VM list is authoritative -- unless you leave it out.** When `azure_params.vm_object_ids` (or
+  `aws_params.vm_object_ids`) is set, `cohesity_protection_group` owns the whole set: VMs added to the group elsewhere are
+  removed on the next apply. When it is omitted the list is *not managed* and whatever the cluster has is kept. For the
+  additive case (the earlier module-based approach only *added* a VM to an existing group) use one
+  `cohesity_protection_group_member` per VM: it adds just its own entry to the group's `objects` and removes just that
+  entry on destroy. See [`examples/protect-vm-members`](examples/protect-vm-members/main.tf). Rules:
+  - **Don't use both on one group.** A group that sets `vm_object_ids` removes members it doesn't list.
+  - The cluster has no per-member endpoint, so each change is a GET and a PUT of the whole group. Members (and the group's own
+    updates) of one group are serialized inside the provider, so parallel applies don't lose each other's changes; another
+    tool editing the group in the same instant still can.
+  - A member already in the group is adopted without a change (and removed on destroy). `terraform import` takes
+    `<protection_group_id>/<object_id>`. A member removed from the group elsewhere is re-added on the next apply.
+  - A group created without `vm_object_ids` starts with an empty object list until its members are added. **Whether a
+    cluster accepts that on create is unverified** (the AWS `kAgent` type documents `objects` as required); if it refuses,
+    seed the group with one VM in `vm_object_ids` and manage the rest as members only after removing that attribute --
+    or keep the list authoritative.
 - Azure groups model `kNative` only; AWS groups support `kNative`, `kAgent` and `kSnapshotManager`, and each accepts only the
   fields the API defines for it (see the table below). Fields Terraform doesn't manage (advanced configs, per-object and
   per-volume/disk exclusions) are preserved on update.
@@ -258,7 +271,8 @@ pull request. Things worth knowing before doing that:
 
 - How to get this into the official provider: fork + pull request, with a mux or an SDKv2 port (see above)
 - More actions: run a protection group now, recover files/folders and databases, cancel a recovery
-- Additive VM-membership resource vs. authoritative group
+- `cohesity_protection_group_member` (additive) is in; open: should the group refuse a `vm_object_ids` that conflicts with members
+  (needs a read of every member at plan time), and per-member settings (disk / volume exclusions)?
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases
 - Policy features not modeled yet: log backups, cloud replication, data lock on replicas, blackout windows, CDP
