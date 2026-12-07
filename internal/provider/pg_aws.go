@@ -237,8 +237,9 @@ func applyAWSParams(body map[string]any, enableIndexing bool, in awsInputs, sour
 
 // azureParamKeys maps Azure VM protection type -> the nested key under azureParams. The API defines more Azure types
 // (kAgent, SQL, blob, Cosmos, ...); only these two are modeled. From the 7.5 createprotectiongroup reference:
-//   kNative          objects, excludeObjectIds, vmTagIds, excludeVmTagIds, indexingPolicy, diskExclusionParams, cloudMigration, ...
-//   kSnapshotManager objects, excludeObjectIds, vmTagIds, excludeVmTagIds, cloudPrePostScript   (no indexingPolicy)
+//
+//	kNative          objects, excludeObjectIds, vmTagIds, excludeVmTagIds, indexingPolicy, diskExclusionParams, cloudMigration, ...
+//	kSnapshotManager objects, excludeObjectIds, vmTagIds, excludeVmTagIds, cloudPrePostScript   (no indexingPolicy)
 var azureParamKeys = map[string]string{
 	"kNative":          "nativeProtectionTypeParams",
 	"kSnapshotManager": "snapshotManagerProtectionTypeParams",

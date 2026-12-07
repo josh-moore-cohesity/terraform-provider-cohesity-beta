@@ -23,7 +23,9 @@ terraform plan                              # clean again: no diff
 ```
 
 Other edits: add/remove entries in `extended_retention` or `archival_targets`, change `schedule_unit`, change `retries`.
-Settings the resource doesn't model (log backups, blackout windows, ...) are left untouched on the cluster.
+Settings the resource doesn't model are left untouched on the cluster. `log_backup`, `cdp`, `blackout_windows` and
+`cloud_replication_targets` follow an "adopt" rule: while you have never set them, whatever the cluster has is kept; once
+set, they are authoritative, and removing the attribute from the configuration removes the setting from the policy.
 
 To replicate to another cluster, register it first with `cohesity_remote_cluster` and add a `replication_targets` entry
 (see [`../remote-clusters`](../remote-clusters)).

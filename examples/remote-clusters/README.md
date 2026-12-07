@@ -66,6 +66,6 @@ Unregistering also stops replication of data already sent; check Cohesity's docu
 - The remote cluster's `password` and `encryption_key` are never returned by the API, so Terraform keeps them (marked sensitive)
   in **state**: protect your state file.
 - `replication_targets` is authoritative: replication targets added to the policy elsewhere are removed on the next apply
-  (like `archival_targets`). Only `RemoteCluster` replicas are modeled; other kinds (e.g. cloud replication) are left alone on read.
+  (like `archival_targets`). `replication_targets` covers `RemoteCluster` replicas only; AWS / Azure replicas are `cloud_replication_targets` on the policy.
 - Replication schedule units are `Runs`, `Days`, `Weeks`, `Months` or `Years` (not `Minutes`). Data lock on a replica isn't modeled.
 - `storage_domain_pairs` (optional) names which local storage domain replicates into which remote one; look the IDs up on each cluster.

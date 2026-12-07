@@ -80,6 +80,27 @@ resource "cohesity_policy" "daily" {
     },
   ]
 
+  # Log backups (databases): every 15 minutes, keep 7 days. Not managed until set; once set,
+  # removing the block removes log backups from the policy. (Commented out: try on a throwaway policy.)
+  # log_backup = {
+  #   schedule_unit      = "Minutes"
+  #   schedule_frequency = 15
+  #   retention_unit     = "Days"
+  #   retention_duration = 7
+  # }
+
+  # No backups on weekday mornings 08:00-10:30 -- one window per day; time_zone defaults to America/New_York.
+  # (Commented out: it really does stop backups in that window.)
+  # blackout_windows = [
+  #   for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"] : {
+  #     day          = d
+  #     start_hour   = 8
+  #     start_minute = 0
+  #     end_hour     = 10
+  #     end_minute   = 30
+  #   }
+  # ]
+
   # WORM data lock -- UNCOMMENT ONLY IF YOU MEAN IT. A Compliance lock cannot be
   # shortened or removed by anyone (including Cohesity support) until it expires,
   # and it applies to the base and every extended retention.
@@ -95,6 +116,23 @@ resource "cohesity_policy" "weekly" {
   retention_duration = 12
   retention_unit     = "Weeks"
 }
+
+# Replicating to the cloud and CDP -- shapes only; the IDs come from your own sources
+# (cohesity_aws_source / cohesity_azure_source, and data.cohesity_source_object for the region / resource group nodes):
+#
+#   cloud_replication_targets = [{
+#     type               = "AWS"                 # or "Azure" (then resource_group_id instead of region_id)
+#     source_id          = cohesity_aws_source.main.id
+#     region_id          = data.cohesity_source_object.region.id
+#     schedule_unit      = "Runs"
+#     retention_unit     = "Weeks"
+#     retention_duration = 4
+#     # data_lock = { duration = 4, unit = "Weeks" }   # Compliance by default -- irreversible until it expires
+#   }]
+#
+#   cdp = { retention_unit = "Hours", retention_duration = 24 }   # keep 24 hours of continuous protection
+#
+# A data_lock block is also accepted on each replication_targets entry and on log_backup / cdp.
 
 # Monthly would be:   schedule_unit = "Months", schedule_days_of_week = ["Sunday"], schedule_week_of_month = "First"
 # Hourly would be:    schedule_unit = "Hours",  schedule_frequency = 4

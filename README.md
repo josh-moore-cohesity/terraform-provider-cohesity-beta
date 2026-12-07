@@ -43,7 +43,7 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_external_target` | Look up an external target by name |
 | resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
 | resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
-| resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets, replication targets (remote clusters) |
+| resource | `cohesity_policy` | Protection policy: schedule, retention, optional WORM data lock, extended retention, archival targets, replication targets (remote clusters, and AWS / Azure cloud replication), log backups, CDP, blackout windows, data lock on replicas |
 | resource | `cohesity_remote_cluster` | Register / edit / unregister a remote Cohesity cluster (e.g. a replication target) |
 | data source | `cohesity_remote_cluster` | Look up an already-registered remote cluster by name |
 | data source | `cohesity_source_object` | Find a node (resource group, virtual network, subnet, VPC, region, ...) in a registered Azure/AWS source's tree by name |
@@ -123,6 +123,7 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   | `cohesity_policy` create / edit / delete, extended retention, archive targets | community [`policyTool.ps1`](https://github.com/bseltz-cohesity/scripts/tree/master/powershell/policyTool), field for field | high -- the script is widely used |
   | `cohesity_external_target` (AWS / Azure / Google / S3-compatible / Oracle; archival / tiering) | Cohesity's published v2 API reference for `/data-protect/external-targets` (GCP's field names also match the community `registerGCPTargets.ps1`, which uses the older v1 API) | medium -- spec only |
   | `cohesity_remote_cluster` register / edit / unregister | published v2 reference for `/remote-clusters` | medium -- spec only |
+  | `cohesity_policy` `log_backup`, `cdp`, `blackout_windows`, `cloud_replication_targets`, `data_lock` on replicas | published v2 reference for `POST /data-protect/policies` (`LogBackupPolicy`, `CdpBackupPolicy`, `BlackoutWindow`, `ReplicationConfig` / `AWSTargetConfig` / `AzureTargetConfig`, `DataLockConfig`), schemas read from the spec | medium -- spec only. The reference marks Azure's `storageAccount` / `storageContainer` / `storageResourceGroup` read-only; the provider sends them if set, which is unverified. Not run against a cluster or mock |
   | `cohesity_policy` `replication_targets` | community `policyTool.ps1` (`addreplica`), field for field; the remote cluster's name is looked up for you | high for the policy body; the cluster ID/name come from the spec above |
   | `cohesity_recover_azure_vms` / `cohesity_recover_aws_vms` | published v2 reference for `POST /data-protect/recoveries`, `GET /data-protect/recoveries/{id}` and `GET /data-protect/objects/{id}/snapshots` (schema read directly from the spec) | medium -- spec only |
   | `cohesity_source_object` | `GET v1 protectionSources` tree, as the AWS tag lookup | medium-low -- node `type` names are examples and the tree contents are assumed |
@@ -284,6 +285,6 @@ pull request. Things worth knowing before doing that:
   (needs a read of every member at plan time), and per-member settings (disk / volume exclusions)?
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases
-- Policy features not modeled yet: log backups, cloud replication, data lock on replicas, blackout windows, CDP
+- Policy features not modeled yet: cascaded replication, extended retention per target, rpaas / cloud-spin / tiering targets, `storageArraySnapshot` and `bmr` backups, `runTimeouts`, `rpoPolicySettings`, data lock on archival targets and the `Administrative` mode on the base retention
 - More external-target types (IBM Cloud Object Storage, NAS, tape); more source types (vCenter, physical, ...)
 - Which resources matter most to real users? (views, storage domains, ...)

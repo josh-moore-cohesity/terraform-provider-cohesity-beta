@@ -59,6 +59,11 @@ type policyModel struct {
 	ExtendedRetention    types.List   `tfsdk:"extended_retention"`
 	ArchivalTargets      types.List   `tfsdk:"archival_targets"`
 	ReplicationTargets   types.List   `tfsdk:"replication_targets"`
+
+	LogBackup               types.Object `tfsdk:"log_backup"`
+	CDP                     types.Object `tfsdk:"cdp"`
+	BlackoutWindows         types.List   `tfsdk:"blackout_windows"`
+	CloudReplicationTargets types.List   `tfsdk:"cloud_replication_targets"`
 }
 
 type replicaModel struct {
@@ -70,12 +75,14 @@ type replicaModel struct {
 	RetentionUnit     types.String `tfsdk:"retention_unit"`
 	RetentionDuration types.Int64  `tfsdk:"retention_duration"`
 	CopyOnRunSuccess  types.Bool   `tfsdk:"copy_on_run_success"`
+	DataLock          types.Object `tfsdk:"data_lock"`
 }
 
 var replicaType = types.ObjectType{AttrTypes: map[string]attr.Type{
 	"cluster_id": types.Int64Type, "schedule_unit": types.StringType, "schedule_frequency": types.Int64Type,
 	"day_of_week": types.StringType, "week_of_month": types.StringType,
 	"retention_unit": types.StringType, "retention_duration": types.Int64Type, "copy_on_run_success": types.BoolType,
+	"data_lock": dataLockType,
 }}
 
 type extRetModel struct {
@@ -114,9 +121,10 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "A protection policy (v2 data-protect/policies): base schedule and retention, optional extended retention, " +
-			"archival (cloud) targets and replication (remote cluster) targets. Edits are applied as GET + overlay + PUT, so policy " +
-			"settings this resource doesn't model (log backups, blackout windows, ...) are left untouched. " +
-			"`archival_targets` and `replication_targets` are authoritative: ones added elsewhere are removed on the next apply.",
+			"archival (cloud) targets, replication (remote cluster) targets and cloud (AWS / Azure) replication, log backups, CDP and " +
+			"blackout windows. Edits are applied as GET + overlay + PUT, so policy settings this resource doesn't model are left untouched. " +
+			"`archival_targets` and `replication_targets` are authoritative: ones added elsewhere are removed on the next apply. " +
+			"`log_backup`, `cdp`, `blackout_windows` and `cloud_replication_targets` are not managed until you set them; after that they are authoritative.",
 		Attributes: map[string]schema.Attribute{
 			"id":          schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":        schema.StringAttribute{Required: true},
@@ -188,9 +196,13 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"retention_duration": schema.Int64Attribute{Required: true},
 					"copy_on_run_success": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
 						Description: "Replicate only after the run succeeds."},
+					"data_lock": dataLockAttribute("the replica on the remote cluster"),
 				}},
 			},
 		},
+	}
+	for k, v := range policyFeatureAttributes() {
+		resp.Schema.Attributes[k] = v
 	}
 }
 
@@ -284,6 +296,7 @@ func (r *policyResource) ValidateConfig(ctx context.Context, req resource.Valida
 			}
 		}
 	}
+	validatePolicyFeatures(ctx, m, &resp.Diagnostics)
 }
 
 // ---------------------------------------------------------------- bodies
@@ -332,7 +345,8 @@ func vaultNames(ctx context.Context, c *client.Client) (map[int64]string, error)
 	return out, nil
 }
 
-func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m policyModel) error {
+// prior is the state before an update (nil on create); see applyPolicyFeatures.
+func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m policyModel, prior *policyModel) error {
 	var days []string
 	if !m.ScheduleDaysOfWeek.IsNull() && !m.ScheduleDaysOfWeek.IsUnknown() {
 		if d := m.ScheduleDaysOfWeek.ElementsAs(ctx, &days, false); d.HasError() {
@@ -350,6 +364,10 @@ func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m
 	reg := ensureMap(bp, "regular", map[string]any{})
 	reg["incremental"] = map[string]any{"schedule": scheduleBody(m.ScheduleUnit.ValueString(), m.ScheduleFrequency.ValueInt64(), days, m.ScheduleWeekOfMonth.ValueString())}
 	reg["retention"] = retentionBody(m.RetentionUnit.ValueString(), m.RetentionDuration.ValueInt64(), lockDur, lockUnit)
+
+	if err := applyPolicyFeatures(ctx, body, bp, m, prior); err != nil {
+		return err
+	}
 
 	body["name"] = m.Name.ValueString()
 	if m.Description.IsNull() {
@@ -419,13 +437,22 @@ func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m
 			return fmt.Errorf("reading replication_targets: %v", d)
 		}
 	}
-	// Replicas that aren't remote clusters (e.g. cloud replication) aren't modeled; keep them as they are.
+	// Cloud (AWS / Azure) replicas belong to cloud_replication_targets: kept as they are until that is set, replaced after.
+	cloudManaged := cloudReplicasManaged(m, prior)
 	list := []any{}
 	for _, e := range asSlice(rtp["replicationTargets"]) {
-		if asString(dig(e, "targetType")) != "RemoteCluster" {
+		switch t := asString(dig(e, "targetType")); {
+		case t == "RemoteCluster":
+		case cloudManaged && (t == "AWS" || t == "Azure"):
+		default:
 			list = append(list, e)
 		}
 	}
+	cloud, err := cloudReplicaBodies(ctx, m)
+	if err != nil {
+		return err
+	}
+	list = append(list, cloud...)
 	if len(reps) > 0 {
 		names, err := remoteClusterNames(ctx, r.c)
 		if err != nil {
@@ -436,9 +463,13 @@ func (r *policyResource) applyPolicy(ctx context.Context, body map[string]any, m
 			if !ok {
 				return fmt.Errorf("remote cluster %d not found (is it registered?)", a.ClusterID.ValueInt64())
 			}
+			lock, err := dataLockOf(ctx, a.DataLock)
+			if err != nil {
+				return err
+			}
 			list = append(list, map[string]any{
 				"schedule":         targetSchedule(a.ScheduleUnit.ValueString(), a.ScheduleFrequency.ValueInt64(), a.DayOfWeek.ValueString(), a.WeekOfMonth.ValueString()),
-				"retention":        retentionBody(a.RetentionUnit.ValueString(), a.RetentionDuration.ValueInt64(), nil, ""),
+				"retention":        lockedRetention(a.RetentionUnit.ValueString(), a.RetentionDuration.ValueInt64(), lock),
 				"copyOnRunSuccess": a.CopyOnRunSuccess.ValueBool(),
 				"targetType":       "RemoteCluster",
 				"remoteTargetConfig": map[string]any{
@@ -496,7 +527,7 @@ func (r *policyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	body := map[string]any{"id": nil}
-	if err := r.applyPolicy(ctx, body, plan); err != nil {
+	if err := r.applyPolicy(ctx, body, plan, nil); err != nil {
 		resp.Diagnostics.AddError("Building policy failed", err.Error())
 		return
 	}
@@ -565,6 +596,7 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
+	importing := st.Name.IsNull()
 	st.Name = types.StringValue(asString(p["name"]))
 	if d := asString(p["description"]); d != "" || !st.Description.IsNull() {
 		st.Description = types.StringValue(d)
@@ -674,7 +706,7 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 			ClusterID: types.Int64Value(cid), ScheduleUnit: types.StringValue(unit), ScheduleFrequency: freq,
 			DayOfWeek: types.StringValue(dow), WeekOfMonth: types.StringValue(wom),
 			RetentionUnit: types.StringValue(asString(dig(a, "retention", "unit"))), RetentionDuration: types.Int64Value(rd),
-			CopyOnRunSuccess: types.BoolValue(copyOK),
+			CopyOnRunSuccess: types.BoolValue(copyOK), DataLock: dataLockFromAPI(dig(a, "retention")),
 		})
 	}
 	if len(reps) == 0 && st.ReplicationTargets.IsNull() {
@@ -683,6 +715,9 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		l, d := types.ListValueFrom(ctx, replicaType, reps)
 		resp.Diagnostics.Append(d...)
 		st.ReplicationTargets = l
+	}
+	if err := readPolicyFeatures(ctx, p, &st, importing); err != nil {
+		resp.Diagnostics.AddError("Reading policy settings failed", err.Error())
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -706,7 +741,7 @@ func (r *policyResource) Update(ctx context.Context, req resource.UpdateRequest,
 		resp.Diagnostics.AddError("Policy not found", "policy "+st.ID.ValueString()+" no longer exists; run terraform refresh")
 		return
 	}
-	if err := r.applyPolicy(ctx, body, plan); err != nil {
+	if err := r.applyPolicy(ctx, body, plan, &st); err != nil {
 		resp.Diagnostics.AddError("Building policy failed", err.Error())
 		return
 	}
