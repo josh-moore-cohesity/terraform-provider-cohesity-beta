@@ -85,7 +85,8 @@ func TestRemoveLastObjectGivesEmptyList(t *testing.T) {
 func TestPgObjectParamsErrors(t *testing.T) {
 	for name, js := range map[string]string{
 		"vmware":         `{"environment":"kVMware"}`,
-		"azure sql":      `{"environment":"kAzure","azureParams":{"protectionType":"kSQL"}}`,
+		"azure sql":      `{"environment":"kAzure","azureParams":{"protectionType":"kAzureSQL"}}`,
+		"azure agent":    `{"environment":"kAzure","azureParams":{"protectionType":"kAgent","agentProtectionTypeParams":{"objects":[]}}}`,
 		"aws odd type":   `{"environment":"kAWS","awsParams":{"protectionType":"kRDSPostgres"}}`,
 		"no params":      `{"environment":"kAzure"}`,
 		"aws no section": `{"environment":"kAWS","awsParams":{"protectionType":"kNative"}}`,
@@ -104,12 +105,12 @@ func TestPgObjectParamsErrors(t *testing.T) {
 // vm_object_ids omitted: the group's own object list (with per-object settings) must come through untouched.
 func TestUnmanagedVMListIsPreserved(t *testing.T) {
 	g := parse(t, azureGroup)
-	applyAzureParams(g, true, nil, nil)
+	applyAzureParams(g, "kNative", true, nil, nil)
 	if ids := objectIDs(t, g); len(ids) != 2 {
 		t.Fatalf("azure ids = %v", ids)
 	}
 	fresh := map[string]any{}
-	applyAzureParams(fresh, true, nil, nil)
+	applyAzureParams(fresh, "kNative", true, nil, nil)
 	if ids := objectIDs(t, map[string]any{"environment": "kAzure", "azureParams": fresh["azureParams"]}); ids == nil || len(ids) != 0 {
 		t.Fatalf("a new unmanaged group should start with an empty list, got %v", ids)
 	}
@@ -198,5 +199,44 @@ func TestPgSeedIDs(t *testing.T) {
 	}
 	if ids, _ := pgSeedIDs(ctx, null, null, true); ids != nil {
 		t.Errorf("nothing set -> nil, got %v", *ids)
+	}
+}
+
+func TestAzureSnapshotManager(t *testing.T) {
+	// a new group: its own params key, protectionType set, no indexingPolicy, nothing under nativeProtectionTypeParams
+	body := map[string]any{}
+	ids := []int64{3}
+	applyAzureParams(body, "kSnapshotManager", true, &ids, nil)
+	az := body["azureParams"].(map[string]any)
+	if az["protectionType"] != "kSnapshotManager" {
+		t.Fatalf("protectionType = %v", az["protectionType"])
+	}
+	if _, ok := az["nativeProtectionTypeParams"]; ok {
+		t.Fatal("kSnapshotManager must not create nativeProtectionTypeParams")
+	}
+	sm := az["snapshotManagerProtectionTypeParams"].(map[string]any)
+	if _, ok := sm["indexingPolicy"]; ok {
+		t.Fatal("kSnapshotManager has no indexingPolicy")
+	}
+	if got := idsOf(asSlice(sm["objects"])); len(got) != 1 || got[0] != 3 {
+		t.Fatalf("objects = %v", got)
+	}
+
+	// an existing group keeps its type and per-object settings on update
+	g := parse(t, `{"environment":"kAzure","azureParams":{"protectionType":"kSnapshotManager","snapshotManagerProtectionTypeParams":{
+	  "objects":[{"id":3,"diskExclusionParams":{"x":1}}],"cloudPrePostScript":{"y":2}}}}`)
+	two := []int64{3, 4}
+	applyAzureParams(g, "kSnapshotManager", false, &two, nil)
+	sm = dig(g, "azureParams", "snapshotManagerProtectionTypeParams").(map[string]any)
+	if len(asSlice(sm["objects"])) != 2 || sm["cloudPrePostScript"] == nil || dig(asSlice(sm["objects"])[0], "diskExclusionParams") == nil {
+		t.Fatalf("unmanaged settings lost: %v", sm)
+	}
+
+	// members work on it too
+	if changed, err := addObject(g, 9); err != nil || !changed {
+		t.Fatalf("add: %v %v", changed, err)
+	}
+	if got := objectIDs(t, g); len(got) != 3 {
+		t.Fatalf("ids = %v", got)
 	}
 }

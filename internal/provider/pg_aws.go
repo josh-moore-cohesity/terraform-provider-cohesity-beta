@@ -235,12 +235,21 @@ func applyAWSParams(body map[string]any, enableIndexing bool, in awsInputs, sour
 	return nil
 }
 
-// applyAzureParams overlays the managed Azure fields (kNative VM protection) onto body. vmIDs nil leaves the
-// group's VM list alone (cohesity_protection_group_member owns it).
-func applyAzureParams(body map[string]any, enableIndexing bool, vmIDs *[]int64, excludeIDs *[]int64) {
+// azureParamKeys maps Azure VM protection type -> the nested key under azureParams. The API defines more Azure types
+// (kAgent, SQL, blob, Cosmos, ...); only these two are modeled. From the 7.5 createprotectiongroup reference:
+//   kNative          objects, excludeObjectIds, vmTagIds, excludeVmTagIds, indexingPolicy, diskExclusionParams, cloudMigration, ...
+//   kSnapshotManager objects, excludeObjectIds, vmTagIds, excludeVmTagIds, cloudPrePostScript   (no indexingPolicy)
+var azureParamKeys = map[string]string{
+	"kNative":          "nativeProtectionTypeParams",
+	"kSnapshotManager": "snapshotManagerProtectionTypeParams",
+}
+
+// applyAzureParams overlays the managed Azure fields onto body for protectionType (kNative or kSnapshotManager).
+// vmIDs nil leaves the group's VM list alone (cohesity_protection_group_member owns it).
+func applyAzureParams(body map[string]any, protectionType string, enableIndexing bool, vmIDs *[]int64, excludeIDs *[]int64) {
 	az := ensureMap(body, "azureParams", map[string]any{})
-	az["protectionType"] = "kNative"
-	native := ensureMap(az, "nativeProtectionTypeParams",
+	az["protectionType"] = protectionType
+	native := ensureMap(az, azureParamKeys[protectionType],
 		map[string]any{"excludeObjectIds": []any{}, "vmTagIds": []any{}, "excludeVmTagIds": []any{}})
 	if vmIDs != nil {
 		native["objects"] = mergeObjects(asSlice(native["objects"]), *vmIDs)
@@ -251,8 +260,10 @@ func applyAzureParams(body map[string]any, enableIndexing bool, vmIDs *[]int64, 
 		native["excludeObjectIds"] = append([]int64{}, *excludeIDs...)
 	}
 
-	idx := ensureMap(native, "indexingPolicy", map[string]any{"includePaths": []any{"/"}, "excludePaths": []any{}})
-	idx["enableIndexing"] = enableIndexing
+	if protectionType != "kSnapshotManager" { // snapshot manager has no indexingPolicy
+		idx := ensureMap(native, "indexingPolicy", map[string]any{"includePaths": []any{"/"}, "excludePaths": []any{}})
+		idx["enableIndexing"] = enableIndexing
+	}
 }
 
 // optIDs is the state value for an optional ID-set attribute that null means "not managed": it follows the

@@ -47,10 +47,15 @@ func pgObjectParams(g map[string]any) (map[string]any, error) {
 	var p any
 	switch env {
 	case "kAzure":
-		if t := asString(dig(g, "azureParams", "protectionType")); t != "" && t != "kNative" {
-			return nil, fmt.Errorf("Azure protection type %q is not supported (only kNative)", t)
+		t := asString(dig(g, "azureParams", "protectionType"))
+		if t == "" {
+			t = "kNative"
 		}
-		p = dig(g, "azureParams", "nativeProtectionTypeParams")
+		key, ok := azureParamKeys[t]
+		if !ok {
+			return nil, fmt.Errorf("Azure protection type %q is not supported (use kNative or kSnapshotManager)", t)
+		}
+		p = dig(g, "azureParams", key)
 	case "kAWS":
 		t := asString(dig(g, "awsParams", "protectionType"))
 		if t == "" {
@@ -116,13 +121,13 @@ func removeObject(g map[string]any, id int64) (bool, error) {
 }
 
 // leavesGroupEmpty reports whether g (after a removal) protects nothing: no objects and, for AWS groups that support
-// tags (not kAgent), no include tags either.
+// tags (all but AWS kAgent), no include tags either (tags are not modeled for Azure but can be set on the cluster).
 func leavesGroupEmpty(g map[string]any) bool {
 	p, err := pgObjectParams(g)
 	if err != nil || len(asSlice(p["objects"])) > 0 {
 		return false
 	}
-	if asString(g["environment"]) == "kAWS" && asString(dig(g, "awsParams", "protectionType")) != "kAgent" && len(asSlice(p["vmTagIds"])) > 0 {
+	if !(asString(g["environment"]) == "kAWS" && asString(dig(g, "awsParams", "protectionType")) == "kAgent") && len(asSlice(p["vmTagIds"])) > 0 {
 		return false
 	}
 	return true
@@ -147,7 +152,7 @@ func (r *protectionGroupMember) Schema(_ context.Context, _ resource.SchemaReque
 		Description: "Adds one VM / instance to an existing protection group, leaving the rest of the group's object list alone. " +
 			"Use it instead of `vm_object_ids` on `cohesity_protection_group` (omit that attribute) when the list is built up from several " +
 			"places, or when other tools also add objects to the group. Do not combine both on the same group: the group's authoritative " +
-			"list would remove the members. Works for Azure (`kNative`) and AWS (`kNative`, `kAgent`, `kSnapshotManager`) groups. " +
+			"list would remove the members. Works for Azure (`kNative`, `kSnapshotManager`) and AWS (`kNative`, `kAgent`, `kSnapshotManager`) groups. " +
 			"Destroying the resource removes the object from the group (and any per-object settings it had there). " +
 			"An object that is already in the group is adopted without a change, and is then removed on destroy. " +
 			"A group cannot be empty: the last object is never removed (a warning is shown instead), so create the group with `initial_vm_object_ids`.",

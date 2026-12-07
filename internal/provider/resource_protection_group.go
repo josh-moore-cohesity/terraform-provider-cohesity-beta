@@ -63,9 +63,10 @@ type pgModel struct {
 }
 
 type azureParamsModel struct {
-	VMObjectIDs        types.Set `tfsdk:"vm_object_ids"`
-	InitialVMObjectIDs types.Set `tfsdk:"initial_vm_object_ids"`
-	ExcludeObjectIDs   types.Set `tfsdk:"exclude_object_ids"`
+	ProtectionType     types.String `tfsdk:"protection_type"`
+	VMObjectIDs        types.Set    `tfsdk:"vm_object_ids"`
+	InitialVMObjectIDs types.Set    `tfsdk:"initial_vm_object_ids"`
+	ExcludeObjectIDs   types.Set    `tfsdk:"exclude_object_ids"`
 }
 
 type awsParamsModel struct {
@@ -84,6 +85,7 @@ type awsParamsModel struct {
 }
 
 var azureParamsAttrTypes = map[string]attr.Type{
+	"protection_type":       types.StringType,
 	"vm_object_ids":         types.SetType{ElemType: types.Int64Type},
 	"initial_vm_object_ids": types.SetType{ElemType: types.Int64Type},
 	"exclude_object_ids":    types.SetType{ElemType: types.Int64Type},
@@ -131,8 +133,14 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 	}
 	attrs["azure_params"] = schema.SingleNestedAttribute{
 		Optional:    true,
-		Description: "Azure VM settings (kNative protection). Required when `environment = \"kAzure\"`, not allowed otherwise.",
+		Description: "Azure VM settings (`kNative` or `kSnapshotManager` protection, see `protection_type`). Required when `environment = \"kAzure\"`, not allowed otherwise.",
 		Attributes: map[string]schema.Attribute{
+			"protection_type": schema.StringAttribute{
+				Optional: true, Computed: true, Default: stringdefault.StaticString("kNative"),
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description: "`kNative` (default) or `kSnapshotManager`. The API defines more Azure types (kAgent, SQL, blob, Cosmos, ...); only these two are modeled. " +
+					"`kSnapshotManager` has no file indexing, so `enable_indexing` has no effect on it. Cannot be changed.",
+			},
 			"vm_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
 				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative when set: VMs added to the group outside Terraform are removed on the next apply. " +
@@ -246,8 +254,16 @@ func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.Valid
 	}
 	if env == "kAzure" && !m.AzureParams.IsNull() && !m.AzureParams.IsUnknown() {
 		var az azureParamsModel
-		if !m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}).HasError() && !az.VMObjectIDs.IsNull() && !az.InitialVMObjectIDs.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("azure_params"), "Conflicting settings", "Set either vm_object_ids or initial_vm_object_ids, not both.")
+		if !m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}).HasError() {
+			if !az.VMObjectIDs.IsNull() && !az.InitialVMObjectIDs.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root("azure_params"), "Conflicting settings", "Set either vm_object_ids or initial_vm_object_ids, not both.")
+			}
+			if known(az.ProtectionType) {
+				if _, ok := azureParamKeys[az.ProtectionType.ValueString()]; !ok {
+					resp.Diagnostics.AddAttributeError(path.Root("azure_params").AtName("protection_type"), "Invalid value",
+						fmt.Sprintf("%q is not valid; use kNative or kSnapshotManager", az.ProtectionType.ValueString()))
+				}
+			}
 		}
 	}
 	if env == "kAWS" && !m.AWSParams.IsNull() && !m.AWSParams.IsUnknown() {
@@ -297,7 +313,14 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 			}
 			excl = &x
 		}
-		applyAzureParams(body, m.EnableIndexing.ValueBool(), ids, excl)
+		ptype := az.ProtectionType.ValueString()
+		if az.ProtectionType.IsNull() || ptype == "" {
+			ptype = "kNative"
+		}
+		if _, ok := azureParamKeys[ptype]; !ok {
+			return fmt.Errorf("azure_params.protection_type must be kNative or kSnapshotManager, got %q", ptype)
+		}
+		applyAzureParams(body, ptype, m.EnableIndexing.ValueBool(), ids, excl)
 	case "kAWS":
 		var a awsParamsModel
 		if d := m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}); d.HasError() {
@@ -397,7 +420,17 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 	switch st.Environment.ValueString() {
 	case "kAzure":
-		native := dig(g, "azureParams", "nativeProtectionTypeParams")
+		atype := asString(dig(g, "azureParams", "protectionType"))
+		if atype == "" {
+			atype = "kNative"
+		}
+		akey, supported := azureParamKeys[atype]
+		if !supported {
+			resp.Diagnostics.AddError("Unsupported protection group", fmt.Sprintf("group %s is an Azure group of protection type %q, which this provider doesn't manage yet (supported: kNative, kSnapshotManager)",
+				st.ID.ValueString(), atype))
+			return
+		}
+		native := dig(g, "azureParams", akey)
 		if b, ok := dig(native, "indexingPolicy", "enableIndexing").(bool); ok {
 			st.EnableIndexing = types.BoolValue(b)
 		}
@@ -417,7 +450,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		if err != nil {
 			resp.Diagnostics.AddError("Reading exclude_object_ids failed", err.Error())
 		}
-		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set, InitialVMObjectIDs: priorAz.InitialVMObjectIDs, ExcludeObjectIDs: excl})
+		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{ProtectionType: types.StringValue(atype), VMObjectIDs: set, InitialVMObjectIDs: priorAz.InitialVMObjectIDs, ExcludeObjectIDs: excl})
 		resp.Diagnostics.Append(d...)
 		st.AzureParams = obj
 		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)

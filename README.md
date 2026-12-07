@@ -39,7 +39,7 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_aws_source` | Look up a registered AWS source by name (case-insensitive) |
 | data source | `cohesity_aws_vm` | Find an EC2 instance's object ID under an AWS source; exact case-insensitive match, ambiguity is an error |
 | data source | `cohesity_aws_tag` | Resolve a tag name to its ID (walks the source tree to any depth); not-found errors list the tags that exist |
-| resource | `cohesity_protection_group` | One protection group resource for every supported environment. Common settings (name, policy, storage domain, start time, SLAs, pause, indexing) plus `environment = "kAzure"` with `azure_params` (the VMs to protect) or `environment = "kAWS"` with `aws_params` (source, protection type, named EC2 instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative`, `kAgent` and `kSnapshotManager`). Full lifecycle (create, read/refresh, update, delete, import) |
+| resource | `cohesity_protection_group` | One protection group resource for every supported environment. Common settings (name, policy, storage domain, start time, SLAs, pause, indexing) plus `environment = "kAzure"` with `azure_params` (the VMs to protect; `kNative` or `kSnapshotManager`) or `environment = "kAWS"` with `aws_params` (source, protection type, named EC2 instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative`, `kAgent` and `kSnapshotManager`). Full lifecycle (create, read/refresh, update, delete, import) |
 | data source | `cohesity_external_target` | Look up an external target by name |
 | resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
 | resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
@@ -175,16 +175,20 @@ The request body of `cohesity_protection_group` was compared with the schemas on
 | `abortInBlackouts`, `pauseInBlackouts`, `advancedConfigs`, `alertPolicy`, `endTimeUsecs`, `pausedNote` | not modeled; kept as the cluster has them on update (`abortInBlackouts` and `alertPolicy` get a default on create) |
 | `isActive`, `permissions`, `missingEntities` | **not sent**. They are not part of the 7.5 request schema; the community scripts send them, earlier revisions of this provider copied that |
 
-`azureParams` (protection type `kNative`, `AzureNativeProtectionGroupParams`):
+`azureParams`: which fields each protection type accepts, and what the resource does about it:
 
-| API field | Terraform |
-|---|---|
-| `objects[].id` | `azure_params.vm_object_ids` |
-| `excludeObjectIds` | `azure_params.exclude_object_ids` |
-| `indexingPolicy.enableIndexing` | `enable_indexing` |
-| `sourceId`, `sourceName` | not sent for Azure (optional in the schema; the cluster derives them) |
-| `vmTagIds`, `excludeVmTagIds`, `diskExclusionParams`, `cloudMigration`, `dataTransferInfo`, `cloudPrePostScript`, per-object `diskExclusionParams` | not modeled |
-| the other Azure protection types (SQL, blob, Cosmos, ...) | not modeled |
+| API field | `kNative` | `kSnapshotManager` |
+|---|---|---|
+| `objects[].id` | `vm_object_ids` / `initial_vm_object_ids` | same |
+| `excludeObjectIds` | `exclude_object_ids` | `exclude_object_ids` |
+| `indexingPolicy.enableIndexing` | `enable_indexing` | **not in the schema**; not sent, `enable_indexing` has no effect |
+| `sourceId`, `sourceName` | not sent (read-only in the schema; the cluster derives them) | same |
+| `vmTagIds`, `excludeVmTagIds` | not modeled | not modeled |
+| `cloudPrePostScript` | not modeled | not modeled |
+| `diskExclusionParams` (group and per-object), `cloudMigration`, `dataTransferInfo` | not modeled | **not in the schema** at group level; per-object `diskExclusionParams` not modeled |
+
+`protection_type` selects the type and forces replacement. The other Azure types the API lists (`kAgent`, `kAzureSQL`,
+`kAzureBlobStorage`, `kAzureCosmosDB*`, `kKubernetes`, ...) are not modeled; `kAgent` has not been checked against the schema.
 
 `awsParams`: which fields each protection type accepts, and what the resource does about it:
 
@@ -223,9 +227,12 @@ file-indexing exclusion list sent for new `kNative`/`kAgent` groups is the commu
     seed for the same VM and the member just adopts it. Set `vm_object_ids` or `initial_vm_object_ids`, not both.
   - For the same reason the cluster would refuse to remove a group's **last** object, so destroying that member leaves the
     VM in the group with a warning; it goes when the group is deleted.
-- Azure groups model `kNative` only; AWS groups support `kNative`, `kAgent` and `kSnapshotManager`, and each accepts only the
-  fields the API defines for it (see the table below). Fields Terraform doesn't manage (advanced configs, per-object and
-  per-volume/disk exclusions) are preserved on update.
+- Azure groups support `kNative` and `kSnapshotManager` (`azure_params.protection_type`, default `kNative`); AWS groups support
+  `kNative`, `kAgent` and `kSnapshotManager`. Each type accepts only the fields the API defines for it (see
+  [Protection group fields against the 7.5 reference](#protection-group-fields-against-the-75-reference)). Azure `kAgent` and the
+  database / storage / Kubernetes protection types the API also lists are not modeled; reading or importing such a group is an
+  error rather than a silent rewrite. Fields Terraform doesn't manage (advanced configs, per-object and per-volume/disk
+  exclusions, tags on Azure) are preserved on update.
 - The optional extras (`exclude_object_ids`, `retention_policy`, `create_ami`, `ami_creation_frequency`,
   `app_consistent_snapshot`) are *not managed* while omitted. Once set, drift is detected; removing one from the
   configuration stops managing it but does not reset the value on the cluster. For AWS, the tag lists are authoritative
