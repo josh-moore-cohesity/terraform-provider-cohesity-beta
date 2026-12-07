@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // parse decodes JSON the way the client does (numbers as json.Number).
@@ -158,5 +161,42 @@ func TestLockGroupSerializes(t *testing.T) {
 	wg.Wait()
 	if n != 50 {
 		t.Fatalf("n = %d", n)
+	}
+}
+
+func TestLeavesGroupEmpty(t *testing.T) {
+	for name, tc := range map[string]struct {
+		js   string
+		want bool
+	}{
+		"azure empty":        {`{"environment":"kAzure","azureParams":{"nativeProtectionTypeParams":{"objects":[]}}}`, true},
+		"azure one left":     {`{"environment":"kAzure","azureParams":{"nativeProtectionTypeParams":{"objects":[{"id":1}]}}}`, false},
+		"aws tags only":      {`{"environment":"kAWS","awsParams":{"protectionType":"kNative","nativeProtectionTypeParams":{"objects":[],"vmTagIds":[[1]]}}}`, false},
+		"aws no tags":        {`{"environment":"kAWS","awsParams":{"protectionType":"kNative","nativeProtectionTypeParams":{"objects":[],"vmTagIds":null}}}`, true},
+		"agent ignores tags": {`{"environment":"kAWS","awsParams":{"protectionType":"kAgent","agentProtectionTypeParams":{"objects":[],"vmTagIds":[[1]]}}}`, true},
+	} {
+		if got := leavesGroupEmpty(parse(t, tc.js)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestPgSeedIDs(t *testing.T) {
+	ctx := context.Background()
+	null := types.SetNull(types.Int64Type)
+	vm, _ := types.SetValueFrom(ctx, types.Int64Type, []int64{1, 2})
+	seed, _ := types.SetValueFrom(ctx, types.Int64Type, []int64{9})
+
+	if ids, _ := pgSeedIDs(ctx, vm, null, false); ids == nil || len(*ids) != 2 {
+		t.Errorf("vm_object_ids should be authoritative, got %v", ids)
+	}
+	if ids, _ := pgSeedIDs(ctx, null, seed, true); ids == nil || len(*ids) != 1 || (*ids)[0] != 9 {
+		t.Errorf("seed should be used on create, got %v", ids)
+	}
+	if ids, _ := pgSeedIDs(ctx, null, seed, false); ids != nil {
+		t.Errorf("seed must be ignored on update, got %v", *ids)
+	}
+	if ids, _ := pgSeedIDs(ctx, null, null, true); ids != nil {
+		t.Errorf("nothing set -> nil, got %v", *ids)
 	}
 }

@@ -115,6 +115,19 @@ func removeObject(g map[string]any, id int64) (bool, error) {
 	return true, nil
 }
 
+// leavesGroupEmpty reports whether g (after a removal) protects nothing: no objects and, for AWS groups that support
+// tags (not kAgent), no include tags either.
+func leavesGroupEmpty(g map[string]any) bool {
+	p, err := pgObjectParams(g)
+	if err != nil || len(asSlice(p["objects"])) > 0 {
+		return false
+	}
+	if asString(g["environment"]) == "kAWS" && asString(dig(g, "awsParams", "protectionType")) != "kAgent" && len(asSlice(p["vmTagIds"])) > 0 {
+		return false
+	}
+	return true
+}
+
 type protectionGroupMember struct{ c *client.Client }
 
 func NewProtectionGroupMemberResource() resource.Resource { return &protectionGroupMember{} }
@@ -136,7 +149,8 @@ func (r *protectionGroupMember) Schema(_ context.Context, _ resource.SchemaReque
 			"places, or when other tools also add objects to the group. Do not combine both on the same group: the group's authoritative " +
 			"list would remove the members. Works for Azure (`kNative`) and AWS (`kNative`, `kAgent`, `kSnapshotManager`) groups. " +
 			"Destroying the resource removes the object from the group (and any per-object settings it had there). " +
-			"An object that is already in the group is adopted without a change, and is then removed on destroy.",
+			"An object that is already in the group is adopted without a change, and is then removed on destroy. " +
+			"A group cannot be empty: the last object is never removed (a warning is shown instead), so create the group with `initial_vm_object_ids`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,
@@ -265,6 +279,14 @@ func (r *protectionGroupMember) Delete(ctx context.Context, req resource.DeleteR
 	changed, err := removeObject(g, st.ObjectID.ValueInt64())
 	if err != nil {
 		resp.Diagnostics.AddError("Cannot remove the object from the protection group", err.Error())
+		return
+	}
+	if changed && leavesGroupEmpty(g) {
+		// A group cannot exist with nothing to protect, so the cluster would refuse this PUT. This is the normal case when
+		// the whole configuration is destroyed (the group is deleted right after its members).
+		resp.Diagnostics.AddWarning("Object left in the protection group",
+			fmt.Sprintf("Object %d is the last one protected by group %s, and a group cannot be empty, so it was not removed from the group. "+
+				"It stays protected until the group is deleted or another object is added.", st.ObjectID.ValueInt64(), gid))
 		return
 	}
 	if changed {

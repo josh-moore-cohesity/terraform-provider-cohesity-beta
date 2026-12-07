@@ -217,10 +217,12 @@ file-indexing exclusion list sent for new `kNative`/`kAgent` groups is the commu
     tool editing the group in the same instant still can.
   - A member already in the group is adopted without a change (and removed on destroy). `terraform import` takes
     `<protection_group_id>/<object_id>`. A member removed from the group elsewhere is re-added on the next apply.
-  - A group created without `vm_object_ids` starts with an empty object list until its members are added. **Whether a
-    cluster accepts that on create is unverified** (the AWS `kAgent` type documents `objects` as required); if it refuses,
-    seed the group with one VM in `vm_object_ids` and manage the rest as members only after removing that attribute --
-    or keep the list authoritative.
+  - **A group cannot exist without a VM**, so a new group needs `vm_object_ids` or `initial_vm_object_ids` (checked at plan
+    time; for AWS `include_tag_ids` also counts, except for `kAgent`). `initial_vm_object_ids` is the non-authoritative
+    way to seed a group that members then fill: it is read only on create and ignored afterwards. Give both a member and the
+    seed for the same VM and the member just adopts it. Set `vm_object_ids` or `initial_vm_object_ids`, not both.
+  - For the same reason the cluster would refuse to remove a group's **last** object, so destroying that member leaves the
+    VM in the group with a warning; it goes when the group is deleted.
 - Azure groups model `kNative` only; AWS groups support `kNative`, `kAgent` and `kSnapshotManager`, and each accepts only the
   fields the API defines for it (see the table below). Fields Terraform doesn't manage (advanced configs, per-object and
   per-volume/disk exclusions) are preserved on update.

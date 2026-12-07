@@ -24,6 +24,7 @@ var (
 	_ resource.Resource                   = &protectionGroup{}
 	_ resource.ResourceWithImportState    = &protectionGroup{}
 	_ resource.ResourceWithValidateConfig = &protectionGroup{}
+	_ resource.ResourceWithModifyPlan     = &protectionGroup{}
 )
 
 // One protection group resource over the v2 /data-protect/protection-groups API (create, get by id, update, delete).
@@ -31,6 +32,10 @@ var (
 // `<environment>Params`; the schema does the same: `environment` plus `azure_params` or `aws_params`.
 
 var pgEnvironments = []string{"kAzure", "kAWS"}
+
+const initialVMsDescription = "The VMs / instances a NEW group starts with, used only when the group is created (a protection group cannot exist " +
+	"with nothing to protect) and ignored afterwards, so later changes to this list do nothing. Not authoritative: further objects are " +
+	"added with `cohesity_protection_group_member`. Use this OR `vm_object_ids`, not both."
 
 type protectionGroup struct{ c *client.Client }
 
@@ -58,16 +63,18 @@ type pgModel struct {
 }
 
 type azureParamsModel struct {
-	VMObjectIDs      types.Set `tfsdk:"vm_object_ids"`
-	ExcludeObjectIDs types.Set `tfsdk:"exclude_object_ids"`
+	VMObjectIDs        types.Set `tfsdk:"vm_object_ids"`
+	InitialVMObjectIDs types.Set `tfsdk:"initial_vm_object_ids"`
+	ExcludeObjectIDs   types.Set `tfsdk:"exclude_object_ids"`
 }
 
 type awsParamsModel struct {
-	SourceID       types.Int64  `tfsdk:"source_id"`
-	ProtectionType types.String `tfsdk:"protection_type"`
-	VMObjectIDs    types.Set    `tfsdk:"vm_object_ids"`
-	IncludeTagIDs  types.List   `tfsdk:"include_tag_ids"`
-	ExcludeTagIDs  types.List   `tfsdk:"exclude_tag_ids"`
+	SourceID           types.Int64  `tfsdk:"source_id"`
+	ProtectionType     types.String `tfsdk:"protection_type"`
+	VMObjectIDs        types.Set    `tfsdk:"vm_object_ids"`
+	InitialVMObjectIDs types.Set    `tfsdk:"initial_vm_object_ids"`
+	IncludeTagIDs      types.List   `tfsdk:"include_tag_ids"`
+	ExcludeTagIDs      types.List   `tfsdk:"exclude_tag_ids"`
 
 	ExcludeObjectIDs     types.Set    `tfsdk:"exclude_object_ids"`
 	RetentionPolicy      types.String `tfsdk:"retention_policy"`
@@ -77,16 +84,18 @@ type awsParamsModel struct {
 }
 
 var azureParamsAttrTypes = map[string]attr.Type{
-	"vm_object_ids":      types.SetType{ElemType: types.Int64Type},
-	"exclude_object_ids": types.SetType{ElemType: types.Int64Type},
+	"vm_object_ids":         types.SetType{ElemType: types.Int64Type},
+	"initial_vm_object_ids": types.SetType{ElemType: types.Int64Type},
+	"exclude_object_ids":    types.SetType{ElemType: types.Int64Type},
 }
 
 var awsParamsAttrTypes = map[string]attr.Type{
-	"source_id":       types.Int64Type,
-	"protection_type": types.StringType,
-	"vm_object_ids":   types.SetType{ElemType: types.Int64Type},
-	"include_tag_ids": types.ListType{ElemType: tagGroupsType}, // a list of groups, each a list of tag IDs
-	"exclude_tag_ids": types.ListType{ElemType: tagGroupsType},
+	"source_id":             types.Int64Type,
+	"protection_type":       types.StringType,
+	"vm_object_ids":         types.SetType{ElemType: types.Int64Type},
+	"initial_vm_object_ids": types.SetType{ElemType: types.Int64Type},
+	"include_tag_ids":       types.ListType{ElemType: tagGroupsType}, // a list of groups, each a list of tag IDs
+	"exclude_tag_ids":       types.ListType{ElemType: tagGroupsType},
 
 	"exclude_object_ids":      types.SetType{ElemType: types.Int64Type},
 	"retention_policy":        types.StringType,
@@ -127,7 +136,11 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"vm_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
 				Description: "Object IDs of the VMs to protect, e.g. from `data.cohesity_azure_vm`. Authoritative when set: VMs added to the group outside Terraform are removed on the next apply. " +
-					"Leave it out to not manage the VM list, e.g. when `cohesity_protection_group_member` resources add the VMs (do not use both on one group).",
+					"Leave it out to not manage the list after creation: use `initial_vm_object_ids` for the VMs a new group starts with and `cohesity_protection_group_member` for the rest (do not use members together with this).",
+			},
+			"initial_vm_object_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: initialVMsDescription,
 			},
 			"exclude_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
@@ -152,7 +165,11 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"vm_object_ids": schema.SetAttribute{
 				Optional: true, ElementType: types.Int64Type,
 				Description: "Object IDs of the EC2 instances to protect (`data.cohesity_aws_vm`). Authoritative when set; a set list needs at least one instance unless `include_tag_ids` is set. " +
-					"Leave it out to not manage the instance list, e.g. when `cohesity_protection_group_member` resources add the instances (do not use both on one group).",
+					"Leave it out to not manage the list after creation: use `initial_vm_object_ids` for the instances a new group starts with and `cohesity_protection_group_member` for the rest (do not use members together with this).",
+			},
+			"initial_vm_object_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: initialVMsDescription,
 			},
 			"include_tag_ids": schema.ListAttribute{
 				Optional: true, ElementType: tagGroupsType,
@@ -227,12 +244,22 @@ func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.Valid
 			resp.Diagnostics.AddAttributeError(path.Root(b.name), "Unexpected settings", fmt.Sprintf("%s can't be set when environment = %q.", b.name, env))
 		}
 	}
+	if env == "kAzure" && !m.AzureParams.IsNull() && !m.AzureParams.IsUnknown() {
+		var az azureParamsModel
+		if !m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}).HasError() && !az.VMObjectIDs.IsNull() && !az.InitialVMObjectIDs.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("azure_params"), "Conflicting settings", "Set either vm_object_ids or initial_vm_object_ids, not both.")
+		}
+	}
 	if env == "kAWS" && !m.AWSParams.IsNull() && !m.AWSParams.IsUnknown() {
 		var a awsParamsModel
 		if m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}).HasError() {
 			return
 		}
-		if a.ProtectionType.IsUnknown() || a.SourceID.IsUnknown() || a.VMObjectIDs.IsUnknown() || a.IncludeTagIDs.IsUnknown() ||
+		if !a.VMObjectIDs.IsNull() && !a.InitialVMObjectIDs.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("aws_params"), "Conflicting settings", "Set either vm_object_ids or initial_vm_object_ids, not both.")
+			return
+		}
+		if a.ProtectionType.IsUnknown() || a.SourceID.IsUnknown() || a.VMObjectIDs.IsUnknown() || a.InitialVMObjectIDs.IsUnknown() || a.IncludeTagIDs.IsUnknown() ||
 			a.ExcludeTagIDs.IsUnknown() || a.ExcludeObjectIDs.IsUnknown() || a.RetentionPolicy.IsUnknown() ||
 			a.CreateAMI.IsUnknown() || a.AMICreationFrequency.IsUnknown() || a.AppConsistent.IsUnknown() {
 			return
@@ -258,13 +285,9 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 		if d := m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}); d.HasError() {
 			return fmt.Errorf("reading azure_params: %v", d)
 		}
-		var ids *[]int64 // nil when omitted: the VM list is not managed
-		if !az.VMObjectIDs.IsNull() {
-			x := []int64{}
-			if d := az.VMObjectIDs.ElementsAs(ctx, &x, false); d.HasError() {
-				return fmt.Errorf("reading azure_params.vm_object_ids: %v", d)
-			}
-			ids = &x
+		ids, err := pgSeedIDs(ctx, az.VMObjectIDs, az.InitialVMObjectIDs, isNew) // nil: the VM list is not managed
+		if err != nil {
+			return fmt.Errorf("reading azure_params: %w", err)
 		}
 		var excl *[]int64
 		if !az.ExcludeObjectIDs.IsNull() {
@@ -283,6 +306,9 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 		in, err := awsInputsFromModel(ctx, a)
 		if err != nil {
 			return err
+		}
+		if in.VMIDs, err = pgSeedIDs(ctx, a.VMObjectIDs, a.InitialVMObjectIDs, isNew); err != nil {
+			return fmt.Errorf("reading aws_params: %w", err)
 		}
 		name := ""
 		if isNew {
@@ -375,7 +401,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		if b, ok := dig(native, "indexingPolicy", "enableIndexing").(bool); ok {
 			st.EnableIndexing = types.BoolValue(b)
 		}
-		priorAz := azureParamsModel{VMObjectIDs: types.SetNull(types.Int64Type), ExcludeObjectIDs: types.SetNull(types.Int64Type)}
+		priorAz := azureParamsModel{VMObjectIDs: types.SetNull(types.Int64Type), InitialVMObjectIDs: types.SetNull(types.Int64Type), ExcludeObjectIDs: types.SetNull(types.Int64Type)}
 		if !st.AzureParams.IsNull() {
 			resp.Diagnostics.Append(st.AzureParams.As(ctx, &priorAz, basetypes.ObjectAsOptions{})...)
 		}
@@ -391,7 +417,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		if err != nil {
 			resp.Diagnostics.AddError("Reading exclude_object_ids failed", err.Error())
 		}
-		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set, ExcludeObjectIDs: excl})
+		obj, d := types.ObjectValueFrom(ctx, azureParamsAttrTypes, azureParamsModel{VMObjectIDs: set, InitialVMObjectIDs: priorAz.InitialVMObjectIDs, ExcludeObjectIDs: excl})
 		resp.Diagnostics.Append(d...)
 		st.AzureParams = obj
 		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)
@@ -401,7 +427,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(st.AWSParams.As(ctx, &prior, basetypes.ObjectAsOptions{})...)
 		} else {
 			prior = awsParamsModel{
-				VMObjectIDs: types.SetNull(types.Int64Type), IncludeTagIDs: types.ListNull(tagGroupsType), ExcludeTagIDs: types.ListNull(tagGroupsType),
+				VMObjectIDs: types.SetNull(types.Int64Type), InitialVMObjectIDs: types.SetNull(types.Int64Type), IncludeTagIDs: types.ListNull(tagGroupsType), ExcludeTagIDs: types.ListNull(tagGroupsType),
 				ExcludeObjectIDs: types.SetNull(types.Int64Type),
 			}
 		}
@@ -410,7 +436,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 			ptype = "kNative"
 		}
 		p := dig(g, "awsParams", awsParamKeys[ptype])
-		a := awsParamsModel{SourceID: prior.SourceID, ProtectionType: types.StringValue(ptype), VMObjectIDs: prior.VMObjectIDs}
+		a := awsParamsModel{SourceID: prior.SourceID, ProtectionType: types.StringValue(ptype), VMObjectIDs: prior.VMObjectIDs, InitialVMObjectIDs: prior.InitialVMObjectIDs}
 		if sid, ok := asInt64(dig(p, "sourceId")); ok {
 			a.SourceID = types.Int64Value(sid)
 		}
@@ -524,4 +550,57 @@ func pgValidateCommon(m pgModel, resp *resource.ValidateConfigResponse) {
 	num("start_minute", m.StartMinute, 0, 59)
 	num("sla_full_minutes", m.SLAFullMinutes, 1, 1<<31)
 	num("sla_incremental_minutes", m.SLAIncrMinutes, 1, 1<<31)
+}
+
+// pgSeedIDs is the object list to send: vm_object_ids when set (authoritative), else on create only the
+// initial_vm_object_ids, else nil (leave the cluster's list alone).
+func pgSeedIDs(ctx context.Context, vm, initial types.Set, isNew bool) (*[]int64, error) {
+	src := vm
+	if src.IsNull() && isNew {
+		src = initial
+	}
+	if src.IsNull() {
+		return nil, nil
+	}
+	ids := []int64{}
+	if d := src.ElementsAs(ctx, &ids, false); d.HasError() {
+		return nil, fmt.Errorf("%v", d)
+	}
+	return &ids, nil
+}
+
+// ModifyPlan: a group cannot be created with nothing to protect, so on create at least one VM / instance must come from
+// vm_object_ids or initial_vm_object_ids (AWS kNative / kSnapshotManager may use include_tag_ids instead).
+// Unknown values are skipped; they are checked by the API at apply time.
+func (r *protectionGroup) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if !req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return // not a create
+	}
+	var m pgModel
+	if resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...); resp.Diagnostics.HasError() {
+		return
+	}
+	switch {
+	case m.Environment.ValueString() == "kAzure" && !m.AzureParams.IsNull() && !m.AzureParams.IsUnknown():
+		var az azureParamsModel
+		if m.AzureParams.As(ctx, &az, basetypes.ObjectAsOptions{}).HasError() || az.VMObjectIDs.IsUnknown() || az.InitialVMObjectIDs.IsUnknown() {
+			return
+		}
+		if len(az.VMObjectIDs.Elements())+len(az.InitialVMObjectIDs.Elements()) == 0 {
+			resp.Diagnostics.AddAttributeError(path.Root("azure_params"), "Nothing to protect",
+				"A protection group cannot be created without at least one VM: set vm_object_ids, or initial_vm_object_ids if cohesity_protection_group_member resources add the rest.")
+		}
+	case m.Environment.ValueString() == "kAWS" && !m.AWSParams.IsNull() && !m.AWSParams.IsUnknown():
+		var a awsParamsModel
+		if m.AWSParams.As(ctx, &a, basetypes.ObjectAsOptions{}).HasError() || a.VMObjectIDs.IsUnknown() || a.InitialVMObjectIDs.IsUnknown() ||
+			a.IncludeTagIDs.IsUnknown() || a.ProtectionType.IsUnknown() {
+			return
+		}
+		n := len(a.VMObjectIDs.Elements()) + len(a.InitialVMObjectIDs.Elements())
+		if n == 0 && (a.ProtectionType.ValueString() == "kAgent" || len(a.IncludeTagIDs.Elements()) == 0) {
+			resp.Diagnostics.AddAttributeError(path.Root("aws_params"), "Nothing to protect",
+				"A protection group cannot be created without at least one instance: set vm_object_ids, or initial_vm_object_ids if cohesity_protection_group_member resources add the rest"+
+					" (include_tag_ids also counts, except for kAgent).")
+		}
+	}
 }
