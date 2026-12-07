@@ -39,7 +39,7 @@ cluster until a resource or data source needs it, and password-auth tokens are r
 | data source | `cohesity_aws_source` | Look up a registered AWS source by name (case-insensitive) |
 | data source | `cohesity_aws_vm` | Find an EC2 instance's object ID under an AWS source; exact case-insensitive match, ambiguity is an error |
 | data source | `cohesity_aws_tag` | Resolve a tag name to its ID (walks the source tree to any depth); not-found errors list the tags that exist |
-| resource | `cohesity_protection_group` | One protection group resource for every supported environment. Common settings (name, policy, storage domain, start time, SLAs, pause, indexing) plus `environment = "kAzure"` with `azure_params` (the VMs to protect; `kNative` or `kSnapshotManager`) or `environment = "kAWS"` with `aws_params` (source, protection type, named EC2 instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative`, `kAgent` and `kSnapshotManager`). Full lifecycle (create, read/refresh, update, delete, import) |
+| resource | `cohesity_protection_group` | One protection group resource for every supported environment. Common settings (name, policy, storage domain, start time, SLAs, pause, indexing) plus `environment = "kAzure"` with `azure_params` (the VMs to protect; `kNative` or `kSnapshotManager`) or `environment = "kAWS"` with `aws_params` (source, protection type, named EC2 instances and/or auto-protect by tag with AND/OR include and exclude groups; `kNative`, `kAgent` and `kSnapshotManager`), or one of the other AWS workloads: `kAwsS3` (`s3_params`), `kAWSRedshift` (`redshift_params`), `kRDSSnapshotManager` / `kRDSPostgresSnapshotManager` / `kAWSMySQL` (`rds_params`). Full lifecycle (create, read/refresh, update, delete, import) |
 | data source | `cohesity_external_target` | Look up an external target by name |
 | resource | `cohesity_azure_source` | Register / edit credentials / unregister an Azure subscription |
 | resource | `cohesity_aws_source` | Register / rotate IAM-user keys / unregister an AWS account (IAM user or IAM role) |
@@ -126,6 +126,7 @@ terraform plan -var azure_source_name=... -var vm_name=... -var policy_name=... 
   | `cohesity_policy` `log_backup`, `cdp`, `blackout_windows`, `cloud_replication_targets`, `data_lock` on replicas | published v2 reference for `POST /data-protect/policies` (`LogBackupPolicy`, `CdpBackupPolicy`, `BlackoutWindow`, `ReplicationConfig` / `AWSTargetConfig` / `AzureTargetConfig`, `DataLockConfig`), schemas read from the spec | medium -- spec only. The reference marks Azure's `storageAccount` / `storageContainer` / `storageResourceGroup` read-only; the provider sends them if set, which is unverified. Not run against a cluster or mock |
   | `cohesity_policy` `replication_targets` | community `policyTool.ps1` (`addreplica`), field for field; the remote cluster's name is looked up for you | high for the policy body; the cluster ID/name come from the spec above |
   | `cohesity_recover_azure_vms` / `cohesity_recover_aws_vms` | published v2 reference for `POST /data-protect/recoveries`, `GET /data-protect/recoveries/{id}` and `GET /data-protect/objects/{id}/snapshots` (schema read directly from the spec) | medium -- spec only |
+  | `cohesity_protection_group` S3 / Redshift / RDS (`s3_params`, `redshift_params`, `rds_params`) | the same `createprotectiongroup` page: `AwsS3ProtectionGroupParams`, `AwsRedshiftProtectionGroupParams`, `AwsRdsProtectionGroupParams`, `AwsRdsPostgresProtectionGroupParams`, `AwsMysqlProtectionGroupParams`, field names and enums read from the spec | **low-medium -- spec only, and the protection-type to params-key mapping is inferred** (the page doesn't state it). Not run against a cluster or mock; no AWS test cluster |
   | `cohesity_source_object` | `GET v1 protectionSources` tree, as the AWS tag lookup | medium-low -- node `type` names are examples and the tree contents are assumed |
   | `cohesity_aws_source` register | published v2 reference for `POST /data-protect/sources/registrations` | medium -- spec only |
   | source credential edit (AWS) | `PUT /backupsources/{id}` flow from the community `updateAWSCredentials.py` | medium-high |
@@ -205,8 +206,37 @@ The request body of `cohesity_protection_group` was compared with the schemas on
 | `createAmi`, `amiCreationFrequency` | n/a | n/a | `create_ami`, `ami_creation_frequency` |
 | `volumeExclusionParams`, per-object `volumeExclusionParams` | not modeled | n/a | not modeled |
 
-The API lists many more AWS protection types (RDS, Aurora, S3, DynamoDB, EBS volumes, ...); none are modeled. The default
+This table is EC2 (`environment = "kAWS"`). The other AWS workloads are separate environments, covered in [AWS workloads: S3, Redshift and RDS](#aws-workloads-s3-redshift-and-rds); Aurora, DynamoDB, EBS volumes, DocumentDB, Neptune and Bedrock are not modeled. The default
 file-indexing exclusion list sent for new `kNative`/`kAgent` groups is the community script's, not an API default.
+
+## AWS workloads: S3, Redshift and RDS
+
+Besides EC2, `cohesity_protection_group` protects these AWS workloads. Each is its own `environment` (the API gives them their own
+top-level value, which is also `awsParams.protectionType`) with its own settings block:
+
+| `environment` | Block | Params object under `awsParams` | Tags | Settings beyond the object list |
+|---|---|---|---|---|
+| `kAwsS3` | `s3_params` | `s3ProtectionTypeParams` | no | `backup_object_level_acls`, `baseline_incremental_frequency` (`Daily`/`Weekly`/`Monthly`), `inventory_report_destination`, `inventory_report_destination_prefix`, `inventory_report_frequency` (`Weekly`/`Monthly`), `skip_on_error`, `storage_class` |
+| `kAWSRedshift` | `redshift_params` | `redshiftProtectionTypeParams` | `redshiftTagIds` | `bucket_auto_create`, `cloud_storage_bucket_name` |
+| `kRDSSnapshotManager` | `rds_params` | `rdsProtectionTypeParams` | `rdsTagIds` | none |
+| `kRDSPostgresSnapshotManager` | `rds_params` | `rdsPostgresProtectionTypeParams` | no | none |
+| `kAWSMySQL` | `rds_params` | `mysqlProtectionTypeParams` | `rdsTagIds` | none |
+
+Every block has `source_id`, `object_ids` / `initial_object_ids` (the same authoritative-or-not rules as `vm_object_ids`, see below),
+`exclude_object_ids` and, where the type has tags, `include_tag_ids` / `exclude_tag_ids`. `cohesity_protection_group_member` works on
+these groups too. Optional settings are *not managed* while omitted. `enable_indexing` has no effect on these groups (none has a file
+indexing policy). Look the object IDs up with `data.cohesity_source_object` (`environment = "kAWS"`, `type` = the node type, e.g.
+`kS3Bucket` or `kRDSInstance`); the error for a miss lists the node types and names that exist.
+
+**Unverified, and the reason this is a first cut.** There is no AWS test cluster, so none of this has run against a cluster. The 7.5
+reference lists 33 AWS protection types and 19 params objects but does **not** say which params key belongs to which protection
+type, and the `environment` values were taken from the enum as written. The table above is inferred from the names. The types where
+the name matches exactly are the more likely to be right (`kAwsS3`, `kAWSRedshift`, `kAWSMySQL`); the RDS snapshot-manager
+mappings are less certain. Also unverified: that the object IDs from `data.cohesity_source_object` are the IDs these groups take,
+and which of the per-type settings the cluster requires on create. Left out on purpose, because the key is ambiguous:
+`kAwsRDSPostgres` / `kAwsRDSPostgresBackup` / `kAWSRDSPostgresDB` (logical PostgreSQL backups), `kRDSMySQLSnapshotManager`, the
+Aurora, Oracle, SQL Server and MariaDB types, and Redshift Serverless. Start with one throwaway group per type, and send a
+`GET /v2/data-protect/protection-groups/{id}` of a group created in the UI to settle the mapping.
 
 ## Behavior to be aware of
 
@@ -286,5 +316,6 @@ pull request. Things worth knowing before doing that:
 - Ephemeral resource / write-only attribute for secrets (keeps them out of state entirely)
 - Acceptance tests with `terraform-plugin-testing`, generated docs with `tfplugindocs`, signed releases
 - Policy features not modeled yet: cascaded replication, extended retention per target, rpaas / cloud-spin / tiering targets, `storageArraySnapshot` and `bmr` backups, `runTimeouts`, `rpoPolicySettings`, data lock on archival targets and the `Administrative` mode on the base retention
+- More AWS workloads: Aurora, DynamoDB, EBS volumes, DocumentDB, Neptune, Bedrock, the other RDS engines (Oracle, SQL Server, MariaDB, logical PostgreSQL backups) and Redshift Serverless; and confirming the S3 / Redshift / RDS mappings against a real cluster
 - More external-target types (IBM Cloud Object Storage, NAS, tape); more source types (vCenter, physical, ...)
 - Which resources matter most to real users? (views, storage domains, ...)

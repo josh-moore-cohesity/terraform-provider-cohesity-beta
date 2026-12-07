@@ -38,7 +38,8 @@ func (d *sourceObjectDS) Schema(_ context.Context, _ datasource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		Description: "Finds a node in a registered source's tree by name and returns its ID: a resource group, virtual network, subnet, " +
 			"storage account, region, VPC, security group, key pair, ... (anything shown under the source in Cohesity). " +
-			"Used to fill `new_location` in the recovery actions. The match is case-insensitive; if several nodes share the name, " +
+			"Used to fill `new_location` in the recovery actions, and to find the object IDs of S3 buckets, RDS instances and Redshift clusters for " +
+			"`cohesity_protection_group` (`object_ids`; whether the node ID is the ID those groups take is unverified). The match is case-insensitive; if several nodes share the name, " +
 			"set `type` to say which. If nothing matches, the error lists the node types found under the source.",
 		Attributes: map[string]schema.Attribute{
 			"environment": schema.StringAttribute{Required: true, Description: "`kAzure` or `kAWS`."},

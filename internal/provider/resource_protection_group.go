@@ -31,7 +31,7 @@ var (
 // The API puts the settings every group shares at the top level and the environment-specific ones under
 // `<environment>Params`; the schema does the same: `environment` plus `azure_params` or `aws_params`.
 
-var pgEnvironments = []string{"kAzure", "kAWS"}
+var pgEnvironments = append([]string{"kAzure", "kAWS"}, awsWorkloadEnvs...)
 
 const initialVMsDescription = "The VMs / instances a NEW group starts with, used only when the group is created (a protection group cannot exist " +
 	"with nothing to protect) and ignored afterwards, so later changes to this list do nothing. Not authoritative: further objects are " +
@@ -60,6 +60,9 @@ type pgModel struct {
 	DeleteSnapshotsOnRM types.Bool   `tfsdk:"delete_snapshots_on_destroy"`
 	AzureParams         types.Object `tfsdk:"azure_params"`
 	AWSParams           types.Object `tfsdk:"aws_params"`
+	S3Params            types.Object `tfsdk:"s3_params"`
+	RedshiftParams      types.Object `tfsdk:"redshift_params"`
+	RDSParams           types.Object `tfsdk:"rds_params"`
 }
 
 type azureParamsModel struct {
@@ -129,7 +132,8 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 	attrs["environment"] = schema.StringAttribute{
 		Required:      true,
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-		Description:   "What the group protects: `kAzure` (Azure VMs; set `azure_params`) or `kAWS` (EC2 instances; set `aws_params`). Cannot be changed.",
+		Description: "What the group protects: `kAzure` (Azure VMs; set `azure_params`), `kAWS` (EC2 instances; set `aws_params`), `kAwsS3` (S3 buckets; set `s3_params`), " +
+			"`kAWSRedshift` (Redshift clusters; set `redshift_params`) or `kRDSSnapshotManager`, `kRDSPostgresSnapshotManager`, `kAWSMySQL` (RDS databases; set `rds_params`). Cannot be changed.",
 	}
 	attrs["azure_params"] = schema.SingleNestedAttribute{
 		Optional:    true,
@@ -209,10 +213,13 @@ func (r *protectionGroup) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 		},
 	}
+	attrs["s3_params"] = s3ParamsAttribute()
+	attrs["redshift_params"] = redshiftParamsAttribute()
+	attrs["rds_params"] = rdsParamsAttribute()
 	resp.Schema = schema.Schema{
 		Description: "A protection group (v2 `/data-protect/protection-groups`: create, get, update, delete). The settings every group shares " +
 			"(name, policy, schedule start, SLAs, ...) are top-level attributes; those specific to what it protects go under " +
-			"`azure_params` (Azure VMs) or `aws_params` (EC2), selected by `environment`. Settings Terraform doesn't manage are preserved on update.",
+			"`azure_params` (Azure VMs), `aws_params` (EC2), `s3_params`, `redshift_params` or `rds_params`, selected by `environment`. Settings Terraform doesn't manage are preserved on update.",
 		Attributes: attrs,
 	}
 }
@@ -240,17 +247,27 @@ func (r *protectionGroup) ValidateConfig(ctx context.Context, req resource.Valid
 			fmt.Sprintf("%q is not valid; use one of: %s", env, strings.Join(pgEnvironments, ", ")))
 		return
 	}
-	block := map[string]struct {
+	blocks := []struct {
 		name string
 		v    types.Object
-	}{"kAzure": {"azure_params", m.AzureParams}, "kAWS": {"aws_params", m.AWSParams}}
-	for e, b := range block {
+		envs []string
+	}{
+		{"azure_params", m.AzureParams, []string{"kAzure"}},
+		{"aws_params", m.AWSParams, []string{"kAWS"}},
+		{"s3_params", m.S3Params, workloadBlocks["s3_params"]},
+		{"redshift_params", m.RedshiftParams, workloadBlocks["redshift_params"]},
+		{"rds_params", m.RDSParams, workloadBlocks["rds_params"]},
+	}
+	for _, b := range blocks {
 		switch {
-		case e == env && b.v.IsNull():
+		case inList(env, b.envs...) && b.v.IsNull():
 			resp.Diagnostics.AddAttributeError(path.Root(b.name), "Missing settings", fmt.Sprintf("%s is required when environment = %q.", b.name, env))
-		case e != env && !b.v.IsNull():
+		case !inList(env, b.envs...) && !b.v.IsNull():
 			resp.Diagnostics.AddAttributeError(path.Root(b.name), "Unexpected settings", fmt.Sprintf("%s can't be set when environment = %q.", b.name, env))
 		}
+	}
+	if w, ok := awsWorkloads[env]; ok {
+		validateWorkload(ctx, m, w, resp)
 	}
 	if env == "kAzure" && !m.AzureParams.IsNull() && !m.AzureParams.IsUnknown() {
 		var az azureParamsModel
@@ -339,7 +356,19 @@ func (r *protectionGroup) applyManaged(ctx context.Context, body map[string]any,
 		}
 		return applyAWSParams(body, m.EnableIndexing.ValueBool(), in, name)
 	default:
-		return fmt.Errorf("environment must be one of %s, got %q", strings.Join(pgEnvironments, ", "), env)
+		w, ok := awsWorkloads[env]
+		if !ok {
+			return fmt.Errorf("environment must be one of %s, got %q", strings.Join(pgEnvironments, ", "), env)
+		}
+		in, err := workloadInputs(ctx, m, w, isNew)
+		if err != nil {
+			return err
+		}
+		name := ""
+		if isNew {
+			name = sourceNameByID(ctx, r.c, "kAWS", in.SourceID)
+		}
+		return applyObjWorkload(body, w, in, name)
 	}
 	return nil
 }
@@ -454,6 +483,7 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.Append(d...)
 		st.AzureParams = obj
 		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)
+		nullWorkloadBlocks(&st)
 	case "kAWS":
 		var prior awsParamsModel
 		if !st.AWSParams.IsNull() {
@@ -502,9 +532,33 @@ func (r *protectionGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.Append(d...)
 		st.AWSParams = obj
 		st.AzureParams = types.ObjectNull(azureParamsAttrTypes)
+		nullWorkloadBlocks(&st)
 	default:
-		resp.Diagnostics.AddError("Unsupported protection group", fmt.Sprintf("group %s has environment %q, which this provider doesn't manage yet (supported: %s)",
-			st.ID.ValueString(), st.Environment.ValueString(), strings.Join(pgEnvironments, ", ")))
+		w, ok := awsWorkloads[st.Environment.ValueString()]
+		if !ok {
+			resp.Diagnostics.AddError("Unsupported protection group", fmt.Sprintf("group %s has environment %q, which this provider doesn't manage yet (supported: %s)",
+				st.ID.ValueString(), st.Environment.ValueString(), strings.Join(pgEnvironments, ", ")))
+			break
+		}
+		obj, err := readWorkloadBlock(ctx, g, w, st.workloadBlock(w), importing)
+		if err != nil {
+			resp.Diagnostics.AddError("Reading "+w.Block+" failed", err.Error())
+			break
+		}
+		st.AzureParams = types.ObjectNull(azureParamsAttrTypes)
+		st.AWSParams = types.ObjectNull(awsParamsAttrTypes)
+		nullWorkloadBlocks(&st)
+		if st.EnableIndexing.IsNull() { // these groups have no indexing policy; keep the schema default so an import shows no diff
+			st.EnableIndexing = types.BoolValue(true)
+		}
+		switch w.Block {
+		case "s3_params":
+			st.S3Params = obj
+		case "redshift_params":
+			st.RedshiftParams = obj
+		default:
+			st.RDSParams = obj
+		}
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -634,6 +688,10 @@ func (r *protectionGroup) ModifyPlan(ctx context.Context, req resource.ModifyPla
 			resp.Diagnostics.AddAttributeError(path.Root("aws_params"), "Nothing to protect",
 				"A protection group cannot be created without at least one instance: set vm_object_ids, or initial_vm_object_ids if cohesity_protection_group_member resources add the rest"+
 					" (include_tag_ids also counts, except for kAgent).")
+		}
+	default:
+		if w, ok := awsWorkloads[m.Environment.ValueString()]; ok {
+			planWorkloadHasObjects(ctx, m, w, resp)
 		}
 	}
 }

@@ -67,7 +67,11 @@ func pgObjectParams(g map[string]any) (map[string]any, error) {
 		}
 		p = dig(g, "awsParams", key)
 	default:
-		return nil, fmt.Errorf("environment %q is not supported (only %s)", env, strings.Join(pgEnvironments, ", "))
+		w, ok := awsWorkloads[env]
+		if !ok {
+			return nil, fmt.Errorf("environment %q is not supported (only %s)", env, strings.Join(pgEnvironments, ", "))
+		}
+		p = dig(g, "awsParams", w.Key)
 	}
 	m, ok := p.(map[string]any)
 	if !ok {
@@ -127,10 +131,22 @@ func leavesGroupEmpty(g map[string]any) bool {
 	if err != nil || len(asSlice(p["objects"])) > 0 {
 		return false
 	}
-	if !(asString(g["environment"]) == "kAWS" && asString(dig(g, "awsParams", "protectionType")) == "kAgent") && len(asSlice(p["vmTagIds"])) > 0 {
+	if key := groupTagKey(g); key != "" && len(asSlice(p[key])) > 0 {
 		return false
 	}
 	return true
+}
+
+// groupTagKey is the key under the group's params that holds its include tag groups, "" if its type has no tag selection.
+func groupTagKey(g map[string]any) string {
+	env := asString(g["environment"])
+	if w, ok := awsWorkloads[env]; ok {
+		return w.IncludeTag
+	}
+	if env == "kAWS" && asString(dig(g, "awsParams", "protectionType")) == "kAgent" {
+		return ""
+	}
+	return "vmTagIds"
 }
 
 type protectionGroupMember struct{ c *client.Client }
@@ -152,7 +168,7 @@ func (r *protectionGroupMember) Schema(_ context.Context, _ resource.SchemaReque
 		Description: "Adds one VM / instance to an existing protection group, leaving the rest of the group's object list alone. " +
 			"Use it instead of `vm_object_ids` on `cohesity_protection_group` (omit that attribute) when the list is built up from several " +
 			"places, or when other tools also add objects to the group. Do not combine both on the same group: the group's authoritative " +
-			"list would remove the members. Works for Azure (`kNative`, `kSnapshotManager`) and AWS (`kNative`, `kAgent`, `kSnapshotManager`) groups. " +
+			"list would remove the members. Works for Azure (`kNative`, `kSnapshotManager`), AWS EC2 (`kNative`, `kAgent`, `kSnapshotManager`), S3, Redshift and RDS groups. " +
 			"Destroying the resource removes the object from the group (and any per-object settings it had there). " +
 			"An object that is already in the group is adopted without a change, and is then removed on destroy. " +
 			"A group cannot be empty: the last object is never removed (a warning is shown instead), so create the group with `initial_vm_object_ids`.",
@@ -170,7 +186,7 @@ func (r *protectionGroupMember) Schema(_ context.Context, _ resource.SchemaReque
 			"object_id": schema.Int64Attribute{
 				Required:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
-				Description:   "Object ID of the VM / instance (`data.cohesity_azure_vm` / `data.cohesity_aws_vm` `object_id`). Cannot be changed.",
+				Description:   "Object ID of the VM / instance / bucket / cluster / database (`data.cohesity_azure_vm` / `data.cohesity_aws_vm` `object_id`, or `data.cohesity_source_object` `id`). Cannot be changed.",
 			},
 		},
 	}
